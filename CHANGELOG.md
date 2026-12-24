@@ -14,7 +14,10 @@
 - `chromium_internal_input_attachments`: `input_attachment<T>` (`Reflect.inputAttachments`) and `inputAttachmentLoad`.
 
 ### Fixed
-- Execution of integer built-ins: `countOneBits` no longer hangs when the top bit is set, and `firstLeadingBit`, `firstTrailingBit`, `extractBits`, and `insertBits` follow the WGSL spec. `let` and `var` take their declared scalar type.
+- Execution of integer built-ins: `countOneBits` no longer hangs when the top bit is set, and `firstLeadingBit`, `firstTrailingBit`, `extractBits`, and `insertBits` follow the WGSL spec.
+- Execution of scalars used the type of the initializing literal instead of the declared type.
+- Execution of untyped vector constructors such as `vec2(1, 2)` always made an `f32` vector.
+- Values given for an `override` with no declared type were truncated to `u32`.
 - `textureStore` on an array texture wrote to the mip level given by `array_index` instead of that layer.
 - `textureLoad` failed on 1d textures and returned a `vec4f` for depth and integer textures.
 - `@size`/`@align` on a struct-typed member were ignored when its struct was nested in another struct ([#102](https://github.com/brendan-duncan/wgsl_reflect/issues/102)).

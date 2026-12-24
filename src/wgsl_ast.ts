@@ -2312,7 +2312,14 @@ export class VectorData extends Data {
       return
     }
 
-    this.data = value.data;
+    // The variable keeps its element type, whatever the type of the value.
+    if (this.data instanceof Float32Array) {
+      this.data = value.data instanceof Float32Array ? value.data : new Float32Array(value.data);
+    } else if (this.data instanceof Int32Array) {
+      this.data = value.data instanceof Int32Array ? value.data : new Int32Array(value.data);
+    } else {
+      this.data = value.data instanceof Uint32Array ? value.data : new Uint32Array(value.data);
+    }
   }
 
   getSubData(exec: ExecInterface, postfix: Expression | null, context: ExecContext): Data | null {

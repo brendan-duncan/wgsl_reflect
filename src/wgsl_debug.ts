@@ -269,9 +269,8 @@ export class WgslDebug {
             const override = this._exec.reflection.getOverrideInfo(k);
             if (override !== null) {
                 if (override.type === null) {
-                    override.type = this._exec.getTypeInfo("u32");
-                }
-                if (override.type.name === "u32" || override.type.name === "i32" || override.type.name === "f32" || override.type.name === "f16") {
+                    context.setVariable(k, this._exec._untypedOverrideValue(k, v as number, context));
+                } else if (override.type.name === "u32" || override.type.name === "i32" || override.type.name === "f32" || override.type.name === "f16") {
                     context.setVariable(k, new ScalarData(v as number, override.type));
                 } else if (override.type.name === "bool") {
                     context.setVariable(k, new ScalarData(v ? 1 : 0, override.type));
@@ -831,7 +830,7 @@ export class WgslDebug {
 
                 for (let ai = 0; ai < fn.node.args.length; ++ai) {
                     const arg = fn.node.args[ai];
-                    const value = this._exec._argumentValue(arg, this._exec.evalExpression(node.args[ai], fnState.context));
+                    const value = this._exec._argumentValue(arg, node.args[ai], fnState.context);
                     fnState.context.createVariable(arg.name, value, arg);
                 }
 
@@ -854,7 +853,7 @@ export class WgslDebug {
 
                         for (let ai = 0; ai < fn.node.args.length; ++ai) {
                             const arg = fn.node.args[ai];
-                            const value = this._exec._argumentValue(arg, this._exec.evalExpression(node.args[ai], fnState.context));
+                            const value = this._exec._argumentValue(arg, node.args[ai], fnState.context);
                             fnState.context.createVariable(arg.name, value, arg);
                         }
 

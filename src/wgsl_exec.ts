@@ -277,7 +277,12 @@ export class WgslExec extends ExecInterface {
 
     execStatement(stmt: Node, context: ExecContext): Data | null {
         if (stmt instanceof Return) {
-            return this.evalExpression(stmt.value, context);
+            const returnType = context.getFunction(context.currentFunctionName)?.node.returnType ?? null;
+            if (returnType === null) {
+                return this.evalExpression(stmt.value, context);
+            }
+            this._typeAbstractVectors(stmt.value, returnType, context);
+            return this._applyDeclaredType(this.evalExpression(stmt.value, context), returnType);
         } else if (stmt instanceof Break) {
             if (stmt.condition) {
                 const c = this.evalExpression(stmt.condition, context);
@@ -384,9 +389,8 @@ export class WgslExec extends ExecInterface {
             const override = this.reflection.getOverrideInfo(k);
             if (override !== null) {
                 if (override.type === null) {
-                    override.type = this.getTypeInfo("u32");
-                }
-                if (WgslExec._numericScalarTypes.has(override.type.name)) {
+                    context.setVariable(k, this._untypedOverrideValue(k, v, context));
+                } else if (WgslExec._numericScalarTypes.has(override.type.name)) {
                     context.setVariable(k, new ScalarData(v, override.type));
                 } else if (WgslExec._vectorTypes.has(override.type.name)) {
                     context.setVariable(k, new VectorData(v, override.type));
@@ -554,17 +558,20 @@ export class WgslExec extends ExecInterface {
 
         for (let ai = 0; ai < f.node.args.length; ++ai) {
             const arg = f.node.args[ai];
-            const value = this._argumentValue(arg, this.evalExpression(node.args[ai], subContext));
+            const value = this._argumentValue(arg, node.args[ai], subContext);
             subContext.setVariable(arg.name, value, arg);
         }
 
         this._execStatements(f.node.body, subContext);
     }
 
-    // The value a function parameter binds to its argument. A ptr<AS, buffer<N>>
-    // parameter narrows the buffer the argument points to, since bufferLength and
-    // buffer views use the smallest buffer size along the call stack.
-    _argumentValue(arg: Argument, value: Data | null): Data | null {
+    // The value a function parameter binds to its argument, converted to the type
+    // of the parameter. A ptr<AS, buffer<N>> parameter narrows the buffer the
+    // argument points to, since bufferLength and buffer views use the smallest
+    // buffer size along the call stack.
+    _argumentValue(arg: Argument, node: Expression, context: ExecContext): Data | null {
+        this._typeAbstractVectors(node, arg.type, context);
+        const value = this.evalExpression(node, context);
         const type = arg.type instanceof PointerType ? arg.type.type : null;
         if (value instanceof PointerData && type instanceof BufferType && type.size > 0) {
             const ref = value.reference;
@@ -573,7 +580,7 @@ export class WgslExec extends ExecInterface {
                 return new PointerData(new TypedData(ref.buffer, this.getTypeInfo(type), ref.offset));
             }
         }
-        return value;
+        return this._applyDeclaredType(value, arg.type);
     }
 
     _increment(node: Increment, context: ExecContext): void {
@@ -1216,36 +1223,166 @@ export class WgslExec extends ExecInterface {
     _const(node: Const, context: ExecContext): void {
         let value = null;
         if (node.value !== null) {
+            if (node.type !== null) {
+                this._typeAbstractVectors(node.value, node.type, context);
+            }
             value = this.evalExpression(node.value, context);
+            // The parser gives a literal its declared type. An untyped const
+            // stays abstract, so it can still convert to any numeric type.
+            if (node.type !== null && node.type.name !== "x32" && !(node.value instanceof LiteralExpr)) {
+                value = this._applyDeclaredType(value, node.type);
+            }
         }
         context.createVariable(node.name, value, node);
+    }
+
+    // The value given for an override declared without a type. Its type is the one
+    // of its default value, which might not have been evaluated yet, in which case
+    // _override converts it.
+    _untypedOverrideValue(name: string, value: number | boolean, context: ExecContext): Data {
+        const data = new ScalarData(Number(value), this.getTypeInfo(Type.x32));
+        return this._convertScalar(data, context.getVariableValue(name));
+    }
+
+    _convertScalar(value: ScalarData, to: Data | null): ScalarData {
+        if (!(to instanceof ScalarData)) {
+            return value;
+        }
+        return new ScalarData(to.typeInfo.name === "bool" ? (value.value !== 0 ? 1 : 0) : value.value, to.typeInfo);
     }
 
     _override(node: Override, context: ExecContext): void {
         // Only set override value if it hasn't been provided as a constant override
         const v = context.getVariable(node.name);
+        if (v !== null && node.type === null && node.value !== null &&
+            v.value instanceof ScalarData && v.value.typeInfo.name === "x32") {
+            v.value = this._convertScalar(v.value,
+                this._applyDeclaredType(this.evalExpression(node.value, context), null));
+        }
         if (v === null || v.value === null) {
             let value = null;
             if (node.value !== null) {
-                value = this.evalExpression(node.value, context);
+                this._typeAbstractVectors(node.value, node.type, context);
+                value = this._applyDeclaredType(this.evalExpression(node.value, context), node.type);
             }
             context.createVariable(node.name, value, node);
         }
     }
 
-    // A variable declared with a scalar type takes that type, not the type of
-    // an abstract literal used to initialize it.
-    _applyDeclaredType(value: Data, type: Type | null): Data {
-        if (value instanceof ScalarData && value.typeInfo.name === "x32" &&
-            (type?.name === "i32" || type?.name === "u32" || type?.name === "f32")) {
-            return new ScalarData(value.value, this.getTypeInfo(type));
+    // Whether an expression is a constant integer expression with no concrete type,
+    // such as `1`, `-1 + 2`, or `vec2(1, 2)`. It converts to the numeric type
+    // it's used as, and is an i32 if nothing gives it one.
+    _isAbstractInt(node: Expression | null, context: ExecContext): boolean {
+        if (node instanceof LiteralExpr) {
+            return node.type.name === "x32";
         }
-        return value;
+        if (node instanceof UnaryOperator) {
+            return (node.operator === "-" || node.operator === "~") && this._isAbstractInt(node.right, context);
+        }
+        if (node instanceof BinaryOperator) {
+            return WgslExec._arithmeticOperators.has(node.operator) &&
+                this._isAbstractInt(node.left, context) && this._isAbstractInt(node.right, context);
+        }
+        if (node instanceof CreateExpr) {
+            return this._isUntypedVec(node.type) &&
+                (node.args ?? []).every((arg) => this._isAbstractInt(arg, context));
+        }
+        if (node instanceof ConstExpr || node instanceof VariableExpr) {
+            const value = context.getVariableValue(node.name);
+            return value instanceof ScalarData && value.typeInfo.name === "x32" && Number.isInteger(value.value);
+        }
+        return false;
+    }
+
+    _isUntypedVec(type: Type | null): boolean {
+        return type instanceof TemplateType && type.format === null &&
+            (type.name === "vec2" || type.name === "vec3" || type.name === "vec4");
+    }
+
+    // Give the untyped vector constructors of an abstract integer expression the
+    // element type of the type the expression is used as, or i32 if it's null.
+    _typeAbstractVectors(node: Expression | null, type: Type | null, context: ExecContext): void {
+        if (!(node instanceof CreateExpr || node instanceof UnaryOperator || node instanceof BinaryOperator) ||
+            !this._isAbstractInt(node, context)) {
+            return;
+        }
+        let format = "i32";
+        if (type !== null) {
+            format = this._elementTypeName(this.getTypeInfo(type));
+        }
+        if (WgslExec._concreteNumericTypes.has(format)) {
+            this._setVectorFormat(node, format);
+        }
+    }
+
+    _setVectorFormat(node: Expression, format: string): void {
+        node.search((n) => {
+            if (n instanceof CreateExpr && this._isUntypedVec(n.type)) {
+                n.type = WgslExec._vecType(n.type.name, format);
+            }
+        });
+    }
+
+    // The name of a scalar type, or of the element type of a vector or matrix.
+    _elementTypeName(info: TypeInfo | null | undefined): string {
+        if (info instanceof TemplateInfo) {
+            return info.format?.name ?? "f32";
+        }
+        // A type declared as vec2i isn't a template.
+        const suffix = info?.name.match(/^vec[234]([iufhb])$/)?.[1];
+        return suffix ? { i: "i32", u: "u32", f: "f32", h: "f16", b: "bool" }[suffix] : info?.name ?? "f32";
+    }
+
+    static _vecType(name: string, format: string): TemplateType {
+        const suffix = { i32: "i", u32: "u", f16: "h", bool: "b" }[format] ?? "f";
+        return TemplateType[name + suffix];
+    }
+
+    // The element type of an untyped vector constructor, given its arguments. An
+    // abstract integer vector that hasn't been given a type is an f32 vector, so
+    // that it can be used with one.
+    _inferVectorFormat(args: Expression[], argValues: Data[], context: ExecContext): string {
+        for (let i = 0; i < args.length; ++i) {
+            if (this._isAbstractInt(args[i], context)) {
+                continue;
+            }
+            const value = argValues[i];
+            const format = this._elementTypeName(value?.typeInfo);
+            // Some builtins label a fractional result with the type of an integer argument.
+            if (value instanceof ScalarData && !Number.isInteger(value.value) && format !== "f16") {
+                return "f32";
+            }
+            return format;
+        }
+        return "f32";
+    }
+
+    // A scalar takes the type it is declared with, not the type of the constant
+    // expression that initializes it. Without a declared type, an abstract integer
+    // becomes an i32.
+    _applyDeclaredType(value: Data | null, type: Type | null): Data | null {
+        if (!(value instanceof ScalarData)) {
+            return value;
+        }
+        const valueType = value.typeInfo.name;
+        if (type === null || type.name === "x32") {
+            return valueType === "x32" && Number.isInteger(value.value) ?
+                new ScalarData(value.value, this.getTypeInfo("i32")) : value;
+        }
+        if (type.name === valueType || (valueType !== "x32" && !WgslExec._concreteNumericTypes.has(valueType))) {
+            return value;
+        }
+        const typeInfo = this.getTypeInfo(type);
+        if (typeInfo === null || typeInfo.name === valueType || !WgslExec._concreteNumericTypes.has(typeInfo.name)) {
+            return value;
+        }
+        return new ScalarData(value.value, typeInfo);
     }
 
     _let(node: Let, context: ExecContext): void {
         let value: Data | null = null;
         if (node.value !== null) {
+            this._typeAbstractVectors(node.value, node.type, context);
             value = this.evalExpression(node.value, context);
             if (value === null) {
                 console.error(`Invalid value for variable ${node.name}. Line ${node.line}`);
@@ -1268,6 +1405,7 @@ export class WgslExec extends ExecInterface {
     _var(node: Var, context: ExecContext): void {
         let value = null;
         if (node.value !== null) {
+            this._typeAbstractVectors(node.value, node.type, context);
             value = this.evalExpression(node.value, context);
             if (value === null) {
                 console.error(`Invalid value for variable ${node.name}. Line ${node.line}`);
@@ -1666,6 +1804,12 @@ export class WgslExec extends ExecInterface {
         return value.getSubData(this, node.postfix, context);
     }
 
+    static readonly _concreteNumericTypes = new Set(["i32", "u32", "f32", "f16"]);
+    static readonly _arithmeticOperators = new Set(["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"]);
+    // Builtins that only take integers.
+    static readonly _integerBuiltins = new Set(["countLeadingZeros", "countOneBits", "countTrailingZeros",
+        "extractBits", "firstLeadingBit", "firstTrailingBit", "insertBits", "reverseBits"]);
+
     static _priority = new Map<string, number>([["f32", 0], ["f16", 1], ["u32", 2], ["i32", 3], ["x32", 3]]);
     _resolveAtomicType(typeInfo: TypeInfo): TypeInfo {
         if (typeInfo instanceof TemplateInfo && typeInfo.name === "atomic" && typeInfo.format) {
@@ -1688,10 +1832,6 @@ export class WgslExec extends ExecInterface {
             if (xv < tv) {
                 t = x[i];
             }
-        }
-
-        if (t.name === "x32") {
-            return this.getTypeInfo("i32");
         }
 
         return t;
@@ -1803,9 +1943,31 @@ export class WgslExec extends ExecInterface {
         return value;
     }
 
+    _typeAbstractOperand(node: Expression, other: Expression, otherValue: Data | null, context: ExecContext): boolean {
+        if (!this._isAbstractInt(node, context) || this._isAbstractInt(other, context)) {
+            return false;
+        }
+        const format = this._elementTypeName(otherValue?.typeInfo);
+        if (!WgslExec._concreteNumericTypes.has(format)) {
+            return false;
+        }
+        this._setVectorFormat(node, format);
+        return true;
+    }
+
     _evalBinaryOpValue(node: BinaryOperator, context: ExecContext): Data | null {
-        const _l = this.evalExpression(node.left, context);
-        const _r = this.evalExpression(node.right, context);
+        let _l = this.evalExpression(node.left, context);
+        let _r = this.evalExpression(node.right, context);
+
+        // An abstract vector takes the element type of the other operand. The
+        // amount of a shift is a u32 whatever the type of the shifted value.
+        if (node.operator !== "<<" && node.operator !== ">>") {
+            if (_l instanceof VectorData && this._typeAbstractOperand(node.left, node.right, _r, context)) {
+                _l = this.evalExpression(node.left, context);
+            } else if (_r instanceof VectorData && this._typeAbstractOperand(node.right, node.left, _l, context)) {
+                _r = this.evalExpression(node.right, context);
+            }
+        }
 
         const l = _l instanceof ScalarData ? _l.value : 
             _l instanceof VectorData ? Array.from(_l.data) :
@@ -1980,7 +2142,7 @@ export class WgslExec extends ExecInterface {
                 const ln = l as number;
                 const rn = r as number;
                 const t = this._maxFormatTypeInfo([_l.typeInfo, _r.typeInfo]);
-                return new ScalarData(ln / rn, t);
+                return new ScalarData(t?.name === "x32" ? Math.trunc(ln / rn) : ln / rn, t);
             }
             case "&": {
                 if (isArray(l) && isArray(r)) {
@@ -2372,7 +2534,7 @@ export class WgslExec extends ExecInterface {
 
         for (let ai = 0; ai < f.node.args.length; ++ai) {
             const arg = f.node.args[ai];
-            const value = this._argumentValue(arg, this.evalExpression(node.args[ai], subContext));
+            const value = this._argumentValue(arg, node.args[ai], subContext);
             subContext.createVariable(arg.name, value, arg);
         }
 
@@ -2380,6 +2542,12 @@ export class WgslExec extends ExecInterface {
     }
 
     _callBuiltinFunction(node: CallExpr | Call, context: ExecContext): Data | null {
+        if (WgslExec._integerBuiltins.has(node.name)) {
+            for (const arg of node.args ?? []) {
+                this._typeAbstractVectors(arg, null, context);
+            }
+        }
+
         switch (node.name) {
             // Logical Built-in Functions
             case "all":
@@ -2737,7 +2905,7 @@ export class WgslExec extends ExecInterface {
             const subContext = context.clone();
             for (let ai = 0; ai < f.node.args.length; ++ai) {
                 const arg = f.node.args[ai];
-                const value = this._argumentValue(arg, this.evalExpression(node.args[ai], subContext));
+                const value = this._argumentValue(arg, node.args[ai], subContext);
                 subContext.setVariable(arg.name, value, arg);
             }
             return this._execStatements(f.node.body, subContext);
@@ -2768,7 +2936,7 @@ export class WgslExec extends ExecInterface {
     }
 
     _callConstructorVec(node: CreateExpr | LiteralExpr, context: ExecContext): Data | null {
-        const typeInfo = this.getTypeInfo(node.type);
+        let typeInfo = this.getTypeInfo(node.type);
         const typeName = node.type.getTypeName();
 
         const count = VectorTypeSize[typeName];
@@ -2778,6 +2946,7 @@ export class WgslExec extends ExecInterface {
         }
 
         const values: number[] = [];
+        const argValues: Data[] = [];
         if (node instanceof LiteralExpr) {
             if (node.isVector) {
                 const a = node.vectorValue;
@@ -2791,6 +2960,7 @@ export class WgslExec extends ExecInterface {
             if (node.args) {
                 for (const arg of node.args) {
                     const argValue = this.evalExpression(arg, context) ;
+                    argValues.push(argValue);
                     if (argValue instanceof VectorData) {
                         const vd = argValue.data;
                         for (let i = 0; i < vd.length; ++i) {
@@ -2805,8 +2975,9 @@ export class WgslExec extends ExecInterface {
             }
         }
 
-        if (node.type instanceof TemplateType && node.type.format === null) {
-            node.type.format = TemplateType.f32; // TODO: get the format from the type of the arg.
+        if (this._isUntypedVec(node.type)) {
+            const args = node instanceof CreateExpr ? node.args ?? [] : [];
+            typeInfo = this.getTypeInfo(WgslExec._vecType(node.type.name, this._inferVectorFormat(args, argValues, context)));
         }
 
         if (values.length === 0) {
