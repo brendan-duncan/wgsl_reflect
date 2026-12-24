@@ -45,6 +45,7 @@ export declare class WgslExec extends ExecInterface {
     _function(node: Function, context: ExecContext): void;
     _const(node: Const, context: ExecContext): void;
     _override(node: Override, context: ExecContext): void;
+    _applyDeclaredType(value: Data, type: Type | null): Data;
     _let(node: Let, context: ExecContext): void;
     _var(node: Var, context: ExecContext): void;
     _switch(node: Switch, context: ExecContext): Data | null;

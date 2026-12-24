@@ -254,7 +254,7 @@ export class BuiltinFunctions {
             if (value & 1) {
                 count++;
             }
-            value >>= 1;
+            value >>>= 1;
         }
         return count;
     }
@@ -435,32 +435,42 @@ export class BuiltinFunctions {
         return new ScalarData(Math.pow(2, s.value), value.typeInfo);
     }
 
+    // WGSL clamps the offset and count to the 32 bits of the value.
+    _bitRange(offset: number, count: number): [number, number] {
+        const o = Math.min(offset, 32);
+        return [o, Math.min(count, 32 - o)];
+    }
+
     ExtractBits(node: CallExpr | Call, context: ExecContext): Data | null {
         const value = this.exec.evalExpression(node.args[0], context);
         const offset = this.exec.evalExpression(node.args[1], context);
         const count = this.exec.evalExpression(node.args[2], context);
         if (offset.typeInfo.name !== "u32" && offset.typeInfo.name !== "x32") {
-            console.error(`ExtractBits() expects an i32 offset argument. Line ${node.line}`);
+            console.error(`ExtractBits() expects a u32 offset argument. Line ${node.line}`);
             return null;
         }
         if (count.typeInfo.name !== "u32" && count.typeInfo.name !== "x32") {
-            console.error(`ExtractBits() expects an i32 count argument. Line ${node.line}`);
+            console.error(`ExtractBits() expects a u32 count argument. Line ${node.line}`);
             return null;
         }
 
-        const o = (offset as ScalarData).value;
-        const c = (count as ScalarData).value;
+        const [o, c] = this._bitRange((offset as ScalarData).value, (count as ScalarData).value);
+        // Signed values are sign extended, unsigned values are zero extended.
+        const extract = (v: number, signed: boolean) => {
+            if (c === 0) {
+                return 0;
+            }
+            const high = v << (32 - o - c);
+            return signed ? high >> (32 - c) : high >>> (32 - c);
+        };
 
         if (value instanceof VectorData) {
-            return new VectorData(value.data.map((v: number) => (v >> o) & ((1 << c) - 1)), value.typeInfo);
+            const signed = value.data instanceof Int32Array;
+            return new VectorData(value.data.map((v: number) => extract(v, signed)), value.typeInfo);
         }
 
-        if (value.typeInfo.name !== "i32" && value.typeInfo.name !== "x32") {
-            console.error(`ExtractBits() expects an i32 argument. Line ${node.line}`);
-            return null;
-        }
-        const v = (value as ScalarData).value;
-        return new ScalarData((v >> o) & ((1 << c) - 1), this.getTypeInfo("i32"));
+        const s = value as ScalarData;
+        return new ScalarData(extract(s.value, s.data instanceof Int32Array), value.typeInfo);
     }
 
     FaceForward(node: CallExpr | Call, context: ExecContext): Data | null {
@@ -478,7 +488,11 @@ export class BuiltinFunctions {
         return null;
     }
 
-    _firstLeadingBit(s: number): number {
+    _firstLeadingBit(s: number, signed: boolean): number {
+        // For negative signed values, find the first bit that differs from the sign bit.
+        if (signed && s < 0) {
+            s = ~s;
+        }
         if (s === 0) {
             return -1;
         }
@@ -488,17 +502,18 @@ export class BuiltinFunctions {
     FirstLeadingBit(node: CallExpr | Call, context: ExecContext): Data | null {
         const value = this.exec.evalExpression(node.args[0], context);
         if (value instanceof VectorData) {
-            return new VectorData(value.data.map((v: number) => this._firstLeadingBit(v)), value.typeInfo);
+            const signed = value.data instanceof Int32Array;
+            return new VectorData(value.data.map((v: number) => this._firstLeadingBit(v, signed)), value.typeInfo);
         }
         const s = value as ScalarData;
-        return new ScalarData(this._firstLeadingBit(s.value), value.typeInfo);
+        return new ScalarData(this._firstLeadingBit(s.value, s.data instanceof Int32Array), value.typeInfo);
     }
 
     _firstTrailingBit(s: number): number {
         if (s === 0) {
             return -1;
         }
-        return Math.log2(s & -s); // n & -n isolates the lowest set bit.  Math.log2 gives its position.
+        return 31 - Math.clz32(s & -s); // n & -n isolates the lowest set bit.
     }
 
     FirstTrailingBit(node: CallExpr | Call, context: ExecContext): Data | null {
@@ -574,9 +589,9 @@ export class BuiltinFunctions {
             return null;
         }
 
-        const o = (offset as ScalarData).value;
-        const c = (count as ScalarData).value;
-        const mask = ((1 << c) - 1) << o;
+        const [o, c] = this._bitRange((offset as ScalarData).value, (count as ScalarData).value);
+        // Shifts use only the low 5 bits of the amount, so 32 needs its own case.
+        const mask = c === 32 ? -1 : c === 0 ? 0 : ((1 << c) - 1) << o;
         const invMask = ~mask;
 
         if (value instanceof VectorData && insert instanceof VectorData) {
