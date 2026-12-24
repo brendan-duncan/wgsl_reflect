@@ -1561,6 +1561,8 @@ export class CallExpr extends Expression {
  */
 export class VariableExpr extends Expression {
   name: string;
+  // The element type this use of an abstract integer vector converts it to.
+  vectorFormat: string | null = null;
 
   constructor(name: string) {
     super();
@@ -1598,6 +1600,8 @@ export class VariableExpr extends Expression {
 export class ConstExpr extends Expression {
   name: string;
   initializer: Expression;
+  // The element type this use of an abstract integer vector converts it to.
+  vectorFormat: string | null = null;
 
   constructor(name: string, initializer: Expression) {
     super();
@@ -1610,6 +1614,17 @@ export class ConstExpr extends Expression {
   }
 
   constEvaluate(context: WgslExec, type?: Type[]): Data | null {
+    const value = context.context.getVariableValue(this.name);
+    if (value instanceof VectorData && value.isAbstractInt) {
+      const data = context.evalExpression(this, context.context);
+      if (type !== undefined && data instanceof ScalarData) {
+        type[0] = data.typeInfo.name === "i32" ? Type.i32 : data.typeInfo.name === "u32" ? Type.u32 :
+          data.typeInfo.name === "f16" ? Type.f16 : Type.f32;
+      } else if (type !== undefined) {
+        this.initializer.constEvaluate(context, type);
+      }
+      return data;
+    }
     const data = context.evalExpression(this.initializer, context.context);
     if (type !== undefined) {
       this.initializer.constEvaluate(context, type);
@@ -2257,6 +2272,9 @@ function _getVectorData(exec: ExecInterface, values: number[], formatName: strin
 
 export class VectorData extends Data {
   data: Int32Array | Uint32Array | Float32Array;
+  // Set for the value of an untyped const such as `const a = vec2(1, 2)`, where
+  // each use of the const converts it to the type it's used as.
+  isAbstractInt: boolean = false;
 
   constructor(value: number[] | Float32Array | Uint32Array | Int32Array, typeInfo: TypeInfo, parent: Data | null = null) {
     super(typeInfo, parent);

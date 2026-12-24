@@ -48,6 +48,8 @@ export declare class WgslExec extends ExecInterface {
     _convertScalar(value: ScalarData, to: Data | null): ScalarData;
     _override(node: Override, context: ExecContext): void;
     _isAbstractInt(node: Expression | null, context: ExecContext): boolean;
+    _makeAbstract(value: Data | null): Data | null;
+    _convertAbstractVector(value: Data, format: string | null): Data;
     _isUntypedVec(type: Type | null): boolean;
     _typeAbstractVectors(node: Expression | null, type: Type | null, context: ExecContext): void;
     _setVectorFormat(node: Expression, format: string): void;
@@ -80,6 +82,7 @@ export declare class WgslExec extends ExecInterface {
     _isVectorType(data: Data): boolean;
     _makeCwiseData(values: number[], typeInfo: TypeInfo): Data;
     _evalBinaryOp(node: BinaryOperator, context: ExecContext): Data | null;
+    _isIntegerData(value: Data | null): boolean;
     _typeAbstractOperand(node: Expression, other: Expression, otherValue: Data | null, context: ExecContext): boolean;
     _evalBinaryOpValue(node: BinaryOperator, context: ExecContext): Data | null;
     _createSubgroupMatrix(node: CreateExpr, context: ExecContext): Data | null;

@@ -2225,6 +2225,29 @@ export async function run() {
             test.equals(run("f32", "out[0] = mix(vec2(0, 0), vec2(1, 1), 0.5).x;"), 0.5);
         });
 
+        await test("untyped const vectors", async function (test) {
+            const run = (type, body, decls = "") => {
+                const shader = `${decls}
+                    @group(0) @binding(0) var<storage, read_write> out: array<${type}>;
+                    @compute @workgroup_size(1) fn main() { ${body} }`;
+                const out = new (type === "f32" ? Float32Array : Int32Array)(1);
+                _newWgslExec(shader).dispatchWorkgroups("main", 1, { 0: { 0: out } });
+                return out[0];
+            };
+            // Each use of the const has its own type, in module and function scope.
+            const c = "const a = vec2(15, 1);";
+            for (const [fn, mod] of [[c, ""], ["", c]]) {
+                test.equals(run("i32", `${fn} let v = a; out[0] = extractBits(v, 0u, 4u).x;`, mod), -1);
+                test.equals(run("i32", `${fn} let v = a / 2; out[0] = v.x;`, mod), 7);
+                test.equals(run("i32", `${fn} let k = 2; let v = (k + a.x) / 2; out[0] = v * 2;`, mod), 16);
+                test.equals(run("f32", `${fn} out[0] = (a * 0.5).x;`, mod), 7.5);
+                test.equals(run("f32", `${fn} let v: vec2f = a; out[0] = (v / 2).x;`, mod), 7.5);
+                test.equals(run("f32", `${fn} let v = a; let w = a * 0.5; out[0] = w.x + f32(v.x);`, mod), 22.5);
+            }
+            test.equals(run("f32", "out[0] = b.x;", "const a = vec2(1, 2); const b = a * 0.5;"), 0.5);
+            test.equals(run("f32", "out[0] = b.x;", "const a = vec2(1, 2); const b = a + vec2f(0.5);"), 1.5);
+        });
+
         await test("constants for an untyped override", async function (test) {
             const run = (type, decls, expr, constants) => {
                 const shader = `${decls}

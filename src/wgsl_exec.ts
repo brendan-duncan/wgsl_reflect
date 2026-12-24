@@ -1223,10 +1223,15 @@ export class WgslExec extends ExecInterface {
     _const(node: Const, context: ExecContext): void {
         let value = null;
         if (node.value !== null) {
-            if (node.type !== null) {
-                this._typeAbstractVectors(node.value, node.type, context);
-            }
+            // The parser has already evaluated a module-scope const to a literal.
+            const isAbstract = node.value instanceof LiteralExpr ?
+                node.value.value instanceof VectorData && node.value.value.isAbstractInt :
+                node.type === null && this._isAbstractInt(node.value, context);
+            this._typeAbstractVectors(node.value, node.type, context);
             value = this.evalExpression(node.value, context);
+            if (isAbstract) {
+                value = this._makeAbstract(value);
+            }
             // The parser gives a literal its declared type. An untyped const
             // stays abstract, so it can still convert to any numeric type.
             if (node.type !== null && node.type.name !== "x32" && !(node.value instanceof LiteralExpr)) {
@@ -1289,9 +1294,30 @@ export class WgslExec extends ExecInterface {
         }
         if (node instanceof ConstExpr || node instanceof VariableExpr) {
             const value = context.getVariableValue(node.name);
-            return value instanceof ScalarData && value.typeInfo.name === "x32" && Number.isInteger(value.value);
+            return value instanceof VectorData ? value.isAbstractInt :
+                value instanceof ScalarData && value.typeInfo.name === "x32" && Number.isInteger(value.value);
         }
         return false;
+    }
+
+    // The value of an untyped const with an abstract integer initializer.
+    _makeAbstract(value: Data | null): Data | null {
+        if (value instanceof VectorData) {
+            value = value.clone();
+            (value as VectorData).isAbstractInt = true;
+        } else if (value instanceof ScalarData && value.typeInfo.name !== "x32") {
+            return new ScalarData(value.value, this.getTypeInfo(Type.x32));
+        }
+        return value;
+    }
+
+    // The value a use of an untyped const vector has, f32 if nothing gives it a type.
+    _convertAbstractVector(value: Data, format: string | null): Data {
+        if (!(value instanceof VectorData) || !value.isAbstractInt) {
+            return value;
+        }
+        const type = WgslExec._vecType(`vec${value.data.length}`, format ?? "f32");
+        return new VectorData(Array.from(value.data), this.getTypeInfo(type));
     }
 
     _isUntypedVec(type: Type | null): boolean {
@@ -1299,11 +1325,10 @@ export class WgslExec extends ExecInterface {
             (type.name === "vec2" || type.name === "vec3" || type.name === "vec4");
     }
 
-    // Give the untyped vector constructors of an abstract integer expression the
-    // element type of the type the expression is used as, or i32 if it's null.
+    // Give the untyped vectors of an abstract integer expression the element type
+    // of the type the expression is used as, or i32 if it's null.
     _typeAbstractVectors(node: Expression | null, type: Type | null, context: ExecContext): void {
-        if (!(node instanceof CreateExpr || node instanceof UnaryOperator || node instanceof BinaryOperator) ||
-            !this._isAbstractInt(node, context)) {
+        if (node instanceof LiteralExpr || !this._isAbstractInt(node, context)) {
             return;
         }
         let format = "i32";
@@ -1316,11 +1341,21 @@ export class WgslExec extends ExecInterface {
     }
 
     _setVectorFormat(node: Expression, format: string): void {
-        node.search((n) => {
-            if (n instanceof CreateExpr && this._isUntypedVec(n.type)) {
-                n.type = WgslExec._vecType(n.type.name, format);
+        if (node instanceof CreateExpr) {
+            if (this._isUntypedVec(node.type)) {
+                node.type = WgslExec._vecType(node.type.name, format);
             }
-        });
+            for (const arg of node.args ?? []) {
+                this._setVectorFormat(arg, format);
+            }
+        } else if (node instanceof UnaryOperator) {
+            this._setVectorFormat(node.right, format);
+        } else if (node instanceof BinaryOperator) {
+            this._setVectorFormat(node.left, format);
+            this._setVectorFormat(node.right, format);
+        } else if (node instanceof ConstExpr || node instanceof VariableExpr) {
+            node.vectorFormat = format;
+        }
     }
 
     // The name of a scalar type, or of the element type of a vector or matrix.
@@ -1632,7 +1667,7 @@ export class WgslExec extends ExecInterface {
     }
 
     _evalConst(node: ConstExpr, context: ExecContext): Data | null {
-        const data = context.getVariableValue(node.name).clone();
+        const data = this._convertAbstractVector(context.getVariableValue(node.name), node.vectorFormat).clone();
         return data.getSubData(this, node.postfix, context);
     }
 
@@ -1801,7 +1836,7 @@ export class WgslExec extends ExecInterface {
         if (value === null) {
             return value;
         }
-        return value.getSubData(this, node.postfix, context);
+        return this._convertAbstractVector(value, node.vectorFormat).getSubData(this, node.postfix, context);
     }
 
     static readonly _concreteNumericTypes = new Set(["i32", "u32", "f32", "f16"]);
@@ -1943,6 +1978,11 @@ export class WgslExec extends ExecInterface {
         return value;
     }
 
+    _isIntegerData(value: Data | null): boolean {
+        const name = value === null ? "" : this._elementTypeName(value.typeInfo);
+        return name === "i32" || name === "u32";
+    }
+
     _typeAbstractOperand(node: Expression, other: Expression, otherValue: Data | null, context: ExecContext): boolean {
         if (!this._isAbstractInt(node, context) || this._isAbstractInt(other, context)) {
             return false;
@@ -1962,9 +2002,12 @@ export class WgslExec extends ExecInterface {
         // An abstract vector takes the element type of the other operand. The
         // amount of a shift is a u32 whatever the type of the shifted value.
         if (node.operator !== "<<" && node.operator !== ">>") {
-            if (_l instanceof VectorData && this._typeAbstractOperand(node.left, node.right, _r, context)) {
+            // An f32 can only meet an integer if it's an element of an abstract vector.
+            const lf = _l instanceof ScalarData && _l.typeInfo.name === "f32" && this._isIntegerData(_r);
+            const rf = _r instanceof ScalarData && _r.typeInfo.name === "f32" && this._isIntegerData(_l);
+            if ((lf || _l instanceof VectorData) && this._typeAbstractOperand(node.left, node.right, _r, context)) {
                 _l = this.evalExpression(node.left, context);
-            } else if (_r instanceof VectorData && this._typeAbstractOperand(node.right, node.left, _l, context)) {
+            } else if ((rf || _r instanceof VectorData) && this._typeAbstractOperand(node.right, node.left, _l, context)) {
                 _r = this.evalExpression(node.right, context);
             }
         }

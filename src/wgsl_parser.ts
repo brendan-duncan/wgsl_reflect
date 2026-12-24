@@ -2,7 +2,7 @@ import { WgslScanner, Token, TokenType, TokenTypes, Comment } from "./wgsl_scann
 import * as AST from "./wgsl_ast.js";
 import { WgslExec } from "./wgsl_exec.js";
 import { TemplateInfo } from "./reflect/info.js";
-import { ScalarData } from "./wgsl_ast.js";
+import { ScalarData, VectorData } from "./wgsl_ast.js";
 import { ParseContext } from "./ast/parse_context.js";
 
 /// Parse a sequence of tokens from the WgslScanner into an Abstract Syntax Tree (AST).
@@ -1790,9 +1790,23 @@ export class WgslParser {
     this._consume(TokenTypes.tokens.equal, "const declarations require an assignment")
 
     const valueExpr = this._short_circuit_or_expression();
+    const declaredType = type;
     try {
       let type = [AST.Type.f32];
+      const isAbstract = declaredType === null && this._exec._isAbstractInt(valueExpr, this._exec.context);
+      this._exec._typeAbstractVectors(valueExpr, declaredType, this._exec.context);
       let constValue = valueExpr.constEvaluate(this._exec, type);
+
+      if (constValue instanceof VectorData) {
+        // The type of an operator on vectors isn't always the one of an operand.
+        type[0] = WgslExec._vecType(`vec${constValue.data.length}`, this._exec._elementTypeName(constValue.typeInfo));
+      }
+      if (isAbstract) {
+        constValue = this._exec._makeAbstract(constValue);
+        if (constValue instanceof ScalarData) {
+          type[0] = AST.Type.x32;
+        }
+      }
 
       if (constValue instanceof ScalarData) {
         this._validateTypeRange(constValue.value, type[0]);
@@ -1816,7 +1830,8 @@ export class WgslParser {
       }
 
       value = this._updateNode(new AST.LiteralExpr(constValue, type[0]));
-      this._exec.context.setVariable(name.toString(), constValue);
+      this._exec.context.setVariable(name.toString(), declaredType !== null ?
+        this._exec._applyDeclaredType(constValue, declaredType) : constValue);
     } catch {
       value = valueExpr;
     }
