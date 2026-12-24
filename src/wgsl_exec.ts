@@ -1233,6 +1233,16 @@ export class WgslExec extends ExecInterface {
         }
     }
 
+    // A variable declared with a scalar type takes that type, not the type of
+    // an abstract literal used to initialize it.
+    _applyDeclaredType(value: Data, type: Type | null): Data {
+        if (value instanceof ScalarData && value.typeInfo.name === "x32" &&
+            (type?.name === "i32" || type?.name === "u32" || type?.name === "f32")) {
+            return new ScalarData(value.value, this.getTypeInfo(type));
+        }
+        return value;
+    }
+
     _let(node: Let, context: ExecContext): void {
         let value: Data | null = null;
         if (node.value !== null) {
@@ -1244,6 +1254,7 @@ export class WgslExec extends ExecInterface {
             if (!(node.value instanceof UnaryOperator)) {
                 value = value.clone();
             }
+            value = this._applyDeclaredType(value, node.type);
         } else {
             const typeName = node.type.name;
             if (WgslExec._defaultableTypes.has(typeName)) {
@@ -1265,6 +1276,7 @@ export class WgslExec extends ExecInterface {
             if (!(node.value instanceof UnaryOperator)) {
                 value = value.clone();
             }
+            value = this._applyDeclaredType(value, node.type);
         } else {
             if (node.type === null) {
                 console.error(`Variable ${node.name} has no type. Line ${node.line}`);

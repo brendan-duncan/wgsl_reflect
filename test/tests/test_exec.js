@@ -2122,5 +2122,38 @@ export async function run() {
             wgsl.dispatchWorkgroups("main", 1, { 0: { 0: a, 1: out } });
             test.equals(out[0], 1 * 1 + 2 * 2 + 3 * 3 + 4 * 4);
         });
+
+        await test("integer bit builtins", async function (test) {
+            const run = (type, expr) => {
+                const shader = `
+                    @group(0) @binding(0) var<storage, read_write> out: array<${type}>;
+                    @compute @workgroup_size(1) fn main() {
+                        var u: u32 = 4294967295u;
+                        var h: u32 = 2147483648u;
+                        var f: u32 = 240u;
+                        var n: i32 = -1;
+                        var m: i32 = -2;
+                        var p: i32 = 15;
+                        out[0] = ${expr};
+                    }`;
+                const out = new (type === "u32" ? Uint32Array : Int32Array)(1);
+                _newWgslExec(shader).dispatchWorkgroups("main", 1, { 0: { 0: out } });
+                return out[0];
+            };
+            test.equals(run("u32", "countOneBits(u)"), 32);
+            test.equals(run("i32", "countOneBits(n)"), 32);
+            test.equals(run("i32", "firstLeadingBit(n)"), -1);
+            test.equals(run("i32", "firstLeadingBit(m)"), 0);
+            test.equals(run("u32", "firstLeadingBit(u)"), 31);
+            test.equals(run("u32", "firstTrailingBit(h)"), 31);
+            test.equals(run("i32", "extractBits(p, 0u, 4u)"), -1);
+            test.equals(run("u32", "extractBits(f, 4u, 4u)"), 15);
+            test.equals(run("u32", "extractBits(u, 0u, 32u)"), 4294967295);
+            test.equals(run("u32", "extractBits(u, 30u, 8u)"), 3);
+            test.equals(run("u32", "extractBits(u, 40u, 4u)"), 0);
+            test.equals(run("u32", "insertBits(f, u, 0u, 32u)"), 4294967295);
+            test.equals(run("u32", "insertBits(f, u, 40u, 4u)"), 240);
+            test.equals(run("u32", "insertBits(f, u, 28u, 8u)"), 4026531840 + 240);
+        });
     }, true);
 }

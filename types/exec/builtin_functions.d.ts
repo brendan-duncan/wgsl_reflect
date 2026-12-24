@@ -44,9 +44,10 @@ export declare class BuiltinFunctions {
     Dot4I8Packed(node: CallExpr | Call, context: ExecContext): Data | null;
     Exp(node: CallExpr | Call, context: ExecContext): Data | null;
     Exp2(node: CallExpr | Call, context: ExecContext): Data | null;
+    _bitRange(offset: number, count: number): [number, number];
     ExtractBits(node: CallExpr | Call, context: ExecContext): Data | null;
     FaceForward(node: CallExpr | Call, context: ExecContext): Data | null;
-    _firstLeadingBit(s: number): number;
+    _firstLeadingBit(s: number, signed: boolean): number;
     FirstLeadingBit(node: CallExpr | Call, context: ExecContext): Data | null;
     _firstTrailingBit(s: number): number;
     FirstTrailingBit(node: CallExpr | Call, context: ExecContext): Data | null;
