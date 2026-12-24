@@ -470,7 +470,9 @@ export class BuiltinFunctions {
         }
 
         const s = value as ScalarData;
-        return new ScalarData(extract(s.value, s.data instanceof Int32Array), value.typeInfo);
+        // An abstract integer literal is an i32.
+        const signed = s.data instanceof Int32Array || s.typeInfo.name === "x32";
+        return new ScalarData(extract(s.value, signed), value.typeInfo);
     }
 
     FaceForward(node: CallExpr | Call, context: ExecContext): Data | null {
@@ -585,7 +587,7 @@ export class BuiltinFunctions {
         const count = this.exec.evalExpression(node.args[3], context);
 
         if (offset.typeInfo.name !== "u32" && offset.typeInfo.name !== "x32") {
-            console.error(`InsertBits() expects an i32 offset argument. Line ${node.line}`);
+            console.error(`InsertBits() expects a u32 offset argument. Line ${node.line}`);
             return null;
         }
 

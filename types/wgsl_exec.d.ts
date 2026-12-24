@@ -1,4 +1,4 @@
-import { Node, Type, Let, Var, Const, If, For, While, Loop, Assign, Increment, Override, Call, BinaryOperator, LiteralExpr, Expression, VariableExpr, CallExpr, CreateExpr, ConstExpr, BitcastExpr, UnaryOperator, Function, Switch, Argument } from "./wgsl_ast.js";
+import { Node, Type, TemplateType, Let, Var, Const, If, For, While, Loop, Assign, Increment, Override, Call, BinaryOperator, LiteralExpr, Expression, VariableExpr, CallExpr, CreateExpr, ConstExpr, BitcastExpr, UnaryOperator, Function, Switch, Argument } from "./wgsl_ast.js";
 import { Data, ScalarData, ControlData } from "./wgsl_ast.js";
 import { Reflect } from "./reflect/reflect.js";
 import { TypeInfo } from "./reflect/info.js";
@@ -36,7 +36,7 @@ export declare class WgslExec extends ExecInterface {
     getVariableName(node: Node, context: ExecContext): string | null;
     _execStatements(statements: Node[], context: ExecContext): Data | null;
     _call(node: Call, context: ExecContext): void;
-    _argumentValue(arg: Argument, value: Data | null): Data | null;
+    _argumentValue(arg: Argument, node: Expression, context: ExecContext): Data | null;
     _increment(node: Increment, context: ExecContext): void;
     _getVariableData(node: Node, context: ExecContext): Data | null;
     _assign(node: Assign, context: ExecContext): void;
@@ -44,8 +44,17 @@ export declare class WgslExec extends ExecInterface {
     _compoundAssignOp(op: string, a: number, b: number, unsigned: boolean, node: Node): number;
     _function(node: Function, context: ExecContext): void;
     _const(node: Const, context: ExecContext): void;
+    _untypedOverrideValue(name: string, value: number | boolean, context: ExecContext): Data;
+    _convertScalar(value: ScalarData, to: Data | null): ScalarData;
     _override(node: Override, context: ExecContext): void;
-    _applyDeclaredType(value: Data, type: Type | null): Data;
+    _isAbstractInt(node: Expression | null, context: ExecContext): boolean;
+    _isUntypedVec(type: Type | null): boolean;
+    _typeAbstractVectors(node: Expression | null, type: Type | null, context: ExecContext): void;
+    _setVectorFormat(node: Expression, format: string): void;
+    _elementTypeName(info: TypeInfo | null | undefined): string;
+    static _vecType(name: string, format: string): TemplateType;
+    _inferVectorFormat(args: Expression[], argValues: Data[], context: ExecContext): string;
+    _applyDeclaredType(value: Data | null, type: Type | null): Data | null;
     _let(node: Let, context: ExecContext): void;
     _var(node: Var, context: ExecContext): void;
     _switch(node: Switch, context: ExecContext): Data | null;
@@ -59,6 +68,9 @@ export declare class WgslExec extends ExecInterface {
     _evalCreate(node: CreateExpr | CallExpr | Call, context: ExecContext): Data | null;
     _evalLiteral(node: LiteralExpr, context: ExecContext): Data | null;
     _evalVariable(node: VariableExpr, context: ExecContext): Data | null;
+    static readonly _concreteNumericTypes: Set<string>;
+    static readonly _arithmeticOperators: Set<string>;
+    static readonly _integerBuiltins: Set<string>;
     static _priority: Map<string, number>;
     _resolveAtomicType(typeInfo: TypeInfo): TypeInfo;
     _maxFormatTypeInfo(x: TypeInfo[]): TypeInfo | null;
@@ -68,6 +80,7 @@ export declare class WgslExec extends ExecInterface {
     _isVectorType(data: Data): boolean;
     _makeCwiseData(values: number[], typeInfo: TypeInfo): Data;
     _evalBinaryOp(node: BinaryOperator, context: ExecContext): Data | null;
+    _typeAbstractOperand(node: Expression, other: Expression, otherValue: Data | null, context: ExecContext): boolean;
     _evalBinaryOpValue(node: BinaryOperator, context: ExecContext): Data | null;
     _createSubgroupMatrix(node: CreateExpr, context: ExecContext): Data | null;
     _evalCall(node: CallExpr, context: ExecContext): Data | null;

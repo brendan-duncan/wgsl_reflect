@@ -826,6 +826,8 @@ export class WgslParser {
       const value = this._short_circuit_or_expression();
       if (type === null && value instanceof AST.LiteralExpr) {
         type = value.type;
+      } else if (type !== null && value instanceof AST.LiteralExpr && value.type === AST.Type.x32) {
+        value.type = type;
       }
       return this._updateNode(new AST.Const(name, type, null, null, value), line);
     }

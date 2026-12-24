@@ -2155,5 +2155,89 @@ export async function run() {
             test.equals(run("u32", "insertBits(f, u, 40u, 4u)"), 240);
             test.equals(run("u32", "insertBits(f, u, 28u, 8u)"), 4026531840 + 240);
         });
+
+        await test("integer bit builtins on vectors", async function (test) {
+            const run = (type, expr) => {
+                const shader = `
+                    @group(0) @binding(0) var<storage, read_write> out: array<${type}>;
+                    @compute @workgroup_size(1) fn main() {
+                        let r = ${expr};
+                        out[0] = r.x;
+                        out[1] = r.y;
+                    }`;
+                const out = new (type === "u32" ? Uint32Array : Int32Array)(2);
+                _newWgslExec(shader).dispatchWorkgroups("main", 1, { 0: { 0: out } });
+                return Array.from(out);
+            };
+            test.equals(run("i32", "firstLeadingBit(vec2i(-1, -2))"), [-1, 0]);
+            test.equals(run("u32", "firstLeadingBit(vec2u(4294967295u, 0u))"), [31, 4294967295]);
+            test.equals(run("i32", "firstTrailingBit(vec2i(0, -2147483648))"), [-1, 31]);
+            test.equals(run("i32", "extractBits(vec2i(15, 7), 0u, 4u)"), [-1, 7]);
+            test.equals(run("u32", "extractBits(vec2u(4294967295u, 240u), 4u, 4u)"), [15, 15]);
+            test.equals(run("u32", "insertBits(vec2u(0u, 240u), vec2u(4294967295u, 1u), 0u, 32u)"), [4294967295, 1]);
+        });
+
+        await test("scalars take their declared type", async function (test) {
+            // Regression: a value kept the type of the constant expression that
+            // initialized it, so `const a: f32 = 1` divided as an integer.
+            const run = (type, body, decls = "") => {
+                const shader = `${decls}
+                    @group(0) @binding(0) var<storage, read_write> out: array<${type}>;
+                    @compute @workgroup_size(1) fn main() { ${body} }`;
+                const out = new (type === "f32" ? Float32Array : Int32Array)(1);
+                _newWgslExec(shader).dispatchWorkgroups("main", 1, { 0: { 0: out } });
+                return out[0];
+            };
+            test.equals(run("f32", "const a: f32 = 1; out[0] = a / 2;"), 0.5);
+            test.equals(run("f32", "var a: f32 = 1 + 2; out[0] = a / 2;"), 1.5);
+            test.equals(run("f32", "var a: f16 = 1; out[0] = f32(a / 2);", "enable f16;"), 0.5);
+            test.equals(run("f32", "out[0] = a / 2;", "override a: f32 = 1;"), 0.5);
+            test.equals(run("f32", "out[0] = half(1);", "fn half(a: f32) -> f32 { return a / 2; }"), 0.5);
+            test.equals(run("f32", "out[0] = one() / 2;", "fn one() -> f32 { return 1; }"), 0.5);
+            // An abstract const still converts to the type it is used as.
+            test.equals(run("f32", "const a = 1; let b: f32 = a; out[0] = b / 2;"), 0.5);
+            // Without a declared type, an integer literal is an i32.
+            test.equals(run("i32", "var a = 15; out[0] = extractBits(a, 0u, 4u);"), -1);
+            test.equals(run("i32", "out[0] = extractBits(15, 0u, 4u);"), -1);
+            test.equals(run("i32", "var a = 0; a--; out[0] = select(0, 1, a < 0);"), 1);
+        });
+
+        await test("untyped vector constructors", async function (test) {
+            const run = (type, body, decls = "") => {
+                const shader = `${decls}
+                    @group(0) @binding(0) var<storage, read_write> out: array<${type}>;
+                    @compute @workgroup_size(1) fn main() { ${body} }`;
+                const out = new (type === "f32" ? Float32Array : Int32Array)(1);
+                _newWgslExec(shader).dispatchWorkgroups("main", 1, { 0: { 0: out } });
+                return out[0];
+            };
+            // Integer literals make a vec2i when nothing gives them another type.
+            test.equals(run("i32", "let v = vec2(15, 1); out[0] = extractBits(v, 0u, 4u).x;"), -1);
+            test.equals(run("i32", "let v = vec2(7, 1) / 2; out[0] = v.x * 2;"), 6);
+            test.equals(run("i32", "let k = 15; let v = vec2(k, 1); out[0] = extractBits(v, 0u, 4u).x;"), -1);
+            test.equals(run("i32", "let v: vec2i = vec2(15, 1); out[0] = extractBits(v, 0u, 4u).x;"), -1);
+            test.equals(run("i32", "var v = vec2i(0); v = vec2(-7, 1); out[0] = (v / 2).x;"), -3);
+            // They convert to the type they're used as.
+            test.equals(run("f32", "let v = vec2(-1, 2) * 0.5; out[0] = v.x;"), -0.5);
+            test.equals(run("f32", "let a = vec2f(0.5); out[0] = (vec2(1, 2) + a).x;"), 1.5);
+            test.equals(run("f32", "let v: vec2f = vec2(1, 2); out[0] = (v / 2).x;"), 0.5);
+            test.equals(run("f32", "out[0] = half(vec2(1, 2));", "fn half(v: vec2f) -> f32 { return v.x / 2; }"), 0.5);
+            test.equals(run("f32", "out[0] = mix(vec2(0, 0), vec2(1, 1), 0.5).x;"), 0.5);
+        });
+
+        await test("constants for an untyped override", async function (test) {
+            const run = (type, decls, expr, constants) => {
+                const shader = `${decls}
+                    @group(0) @binding(0) var<storage, read_write> out: array<${type}>;
+                    @compute @workgroup_size(1) fn main() { out[0] = ${expr}; }`;
+                const out = new (type === "f32" ? Float32Array : Int32Array)(1);
+                _newWgslExec(shader).dispatchWorkgroups("main", 1, { 0: { 0: out } }, { constants });
+                return out[0];
+            };
+            test.equals(run("f32", "override a = 1.0;", "a", { a: 2.5 }), 2.5);
+            test.equals(run("f32", "override a = 1.0;", "a / 2", { a: 3 }), 1.5);
+            test.equals(run("i32", "override a = 15;", "a / 2", { a: -3 }), -1);
+            test.equals(run("f32", "override a = 1.0; override b = a * 2;", "b", { a: 2.5 }), 5);
+        });
     }, true);
 }
