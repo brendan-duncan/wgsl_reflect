@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.8.0
 
 ### Added
 - Comments are attached to AST nodes (`leadingComments`, `trailingComments`) and reflection info (`comment`) ([#101](https://github.com/brendan-duncan/wgsl_reflect/issues/101)).
