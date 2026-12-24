@@ -601,6 +601,7 @@ export declare class CallExpr extends Expression {
  */
 export declare class VariableExpr extends Expression {
     name: string;
+    vectorFormat: string | null;
     constructor(name: string);
     get astNodeType(): string;
     search(callback: (node: Node) => void): void;
@@ -614,6 +615,7 @@ export declare class VariableExpr extends Expression {
 export declare class ConstExpr extends Expression {
     name: string;
     initializer: Expression;
+    vectorFormat: string | null;
     constructor(name: string, initializer: Expression);
     get astNodeType(): string;
     constEvaluate(context: WgslExec, type?: Type[]): Data | null;
@@ -831,6 +833,7 @@ export declare class ScalarData extends Data {
 }
 export declare class VectorData extends Data {
     data: Int32Array | Uint32Array | Float32Array;
+    isAbstractInt: boolean;
     constructor(value: number[] | Float32Array | Uint32Array | Int32Array, typeInfo: TypeInfo, parent?: Data | null);
     clone(): Data;
     setDataValue(exec: ExecInterface, value: Data, postfix: Expression | null, context: ExecContext): void;
