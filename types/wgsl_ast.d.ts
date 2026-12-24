@@ -287,7 +287,8 @@ export declare class Return extends Statement {
  */
 export declare class Enable extends Statement {
     name: string;
-    constructor(name: string);
+    extensions: string[];
+    constructor(name: string, extensions?: string[]);
     get astNodeType(): string;
 }
 /**
@@ -338,6 +339,7 @@ export declare class Discard extends Statement {
 export declare class Break extends Statement {
     condition: Expression | null;
     loopId: number;
+    search(callback: (node: Node) => void): void;
     get astNodeType(): string;
 }
 /**
@@ -389,6 +391,7 @@ export declare class ForwardType extends Type {
  * @category AST
  */
 export declare class BufferType extends Type {
+    countExpression: Expression | null;
     size: number;
     constructor(size: number);
     get astNodeType(): string;
@@ -490,6 +493,7 @@ export declare class PointerType extends Type {
  * @category AST
  */
 export declare class ArrayType extends Type {
+    countExpression: Expression | null;
     attributes: Attribute[] | null;
     format: Type | null;
     count: number;
@@ -544,6 +548,7 @@ export declare class SamplerType extends Type {
  */
 export declare class Expression extends Node {
     postfix: Expression | null;
+    search(callback: (node: Node) => void): void;
     hasParen: boolean;
     constructor();
 }
@@ -786,6 +791,7 @@ export declare class Member extends Node {
  * @category AST
  */
 export declare class Attribute extends Node {
+    expressions: Expression[];
     name: string;
     value: string | string[] | null;
     constructor(name: string, value: string | string[] | null);
@@ -832,6 +838,7 @@ export declare class ScalarData extends Data {
     toString(): string;
 }
 export declare class VectorData extends Data {
+    halfOffset?: number;
     data: Int32Array | Uint32Array | Float32Array;
     isAbstractInt: boolean;
     constructor(value: number[] | Float32Array | Uint32Array | Int32Array, typeInfo: TypeInfo, parent?: Data | null);
@@ -851,7 +858,10 @@ export declare class MatrixData extends Data {
 export declare class TypedData extends Data {
     buffer: ArrayBuffer;
     offset: number;
-    constructor(data: ArrayBuffer | Float32Array | Uint32Array | Int32Array | Uint8Array | Int8Array, typeInfo: TypeInfo, offset?: number, parent?: Data | null);
+    readonly byteLength: number;
+    constructor(data: ArrayBuffer | ArrayBufferView, typeInfo: TypeInfo, offset?: number, parent?: Data | null, byteLength?: number);
+    private _checkRange;
+    private _readHalf;
     clone(): Data;
     setDataValue(exec: ExecInterface, value: Data, postfix: Expression | null, context: ExecContext): void;
     setData(exec: ExecInterface, value: Data, typeInfo: TypeInfo, offset: number, context: ExecContext): void;
@@ -864,18 +874,22 @@ export declare class TypedData extends Data {
     toString(): string;
 }
 export declare class SamplerData extends Data {
+    fromTable: boolean;
     descriptor: Record<string, unknown>;
     constructor(descriptor: Record<string, unknown>, typeInfo: TypeInfo);
     clone(): Data;
     getSubData(exec: ExecInterface, postfix: Expression | null, context: ExecContext): Data | null;
 }
 export declare class TextureData extends Data {
+    fromTable: boolean;
+    filterable?: boolean;
     data: Array<ArrayBuffer | Float32Array | Uint32Array | Int32Array | Uint8Array | Int8Array>;
     descriptor: Object;
     view: Object | null;
     constructor(data: Array<ArrayBuffer | Float32Array | Uint32Array | Int32Array | Uint8Array | Int8Array>, typeInfo: TypeInfo, descriptor: Object, view: Object | null);
     clone(): Data;
     getSubData(exec: ExecInterface, postfix: Expression | null, context: ExecContext): Data | null;
+    private _extent;
     get width(): number;
     get height(): number;
     get depthOrArrayLayers(): number;

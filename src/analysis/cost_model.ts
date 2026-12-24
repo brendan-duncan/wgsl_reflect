@@ -24,7 +24,7 @@
 
 import * as AST from "../wgsl_ast.js";
 import { WgslParser } from "../wgsl_parser.js";
-import { constExprValue, workgroupSizeOf } from "../utils/const_expr.js";
+import { constExprValue, moduleConstants, workgroupSizeOf } from "../utils/const_expr.js";
 
 // -----------------------------------------------------------------------------
 // Cost dimensions and weights
@@ -387,16 +387,12 @@ class CostTreeBuilder {
     // ---------------------------------------------------------------------
 
     private _collectModuleScope(): void {
+        moduleConstants(this._ast, this._moduleConsts);
         for (const statement of this._ast) {
             if (statement instanceof AST.Function) {
                 this._functions.set(statement.name, statement);
             } else if (statement instanceof AST.Var) {
                 this._moduleVars.set(statement.name, classifyStorage(statement.storage, statement.type));
-            } else if (statement instanceof AST.Const || statement instanceof AST.Override) {
-                const v = this._constValue(statement.value);
-                if (v !== null) {
-                    this._moduleConsts.set(statement.name, v);
-                }
             }
         }
     }

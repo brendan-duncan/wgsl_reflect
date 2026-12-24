@@ -787,7 +787,7 @@ let out_of_range = (0x1ffffffff / 8u); // u32 - 20
               format: {
                 name: "f32",
               },
-              count: { value: 5 },
+              count: 5,
             },
           },
           {

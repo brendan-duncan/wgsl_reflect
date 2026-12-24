@@ -13,12 +13,13 @@ export declare const QUAD_RENDEZVOUS_BUILTINS: Set<string>;
 interface BindingEntry {
     texture?: unknown;
     descriptor?: unknown;
-    uniform?: ArrayBuffer;
+    uniform?: ArrayBuffer | ArrayBufferView;
+    filterable?: boolean;
     sampler?: Record<string, unknown>;
     view?: unknown;
     texelBuffer?: ArrayBuffer | ArrayBufferView;
 }
-type BindGroupEntry = BindingEntry | BindingEntry[];
+type BindGroupEntry = BindingEntry | BindingEntry[] | ArrayBuffer | ArrayBufferView;
 type StageInputs = Record<string, number | number[] | Float32Array | Uint32Array | Int32Array>;
 export declare class WgslDebug {
     private _code;
@@ -37,6 +38,7 @@ export declare class WgslDebug {
     getVariableValue(name: string): number | number[] | null;
     reset(): void;
     startDebug(): void;
+    private _entryContext;
     get context(): ExecContext;
     private _resolveState;
     private _resolveCurrentState;

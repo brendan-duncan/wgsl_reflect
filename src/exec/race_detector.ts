@@ -24,7 +24,6 @@
 //   * workgroupUniformLoad is a barrier too, but it is an expression that
 //     returns a value, so it needs a different hook and is not handled here.
 //   * Vector-component access (`v.x`) is tracked at whole-vector granularity.
-//   * `var<workgroup>` memory is not re-initialized between workgroups.
 // =============================================================================
 
 import * as AST from "../wgsl_ast.js";
@@ -149,7 +148,7 @@ export class TrackedTypedData extends TypedData {
     private _tracker: MemoryTracker;
     private _bufferId: string;
 
-    constructor(data: ArrayBuffer, typeInfo: TypeInfo, tracker: MemoryTracker, bufferId: string) {
+    constructor(data: ArrayBuffer | ArrayBufferView, typeInfo: TypeInfo, tracker: MemoryTracker, bufferId: string) {
         super(data, typeInfo, 0, null);
         this._tracker = tracker;
         this._bufferId = bufferId;
@@ -396,12 +395,10 @@ export function detectRaces(
     const exec: WgslExec = debug.exec;
     const context: ExecContext = exec.context;
 
-    // Define module-scope declarations (globals, functions, workgroup vars).
-    exec._execStatements(exec.ast, context);
-
     if (config && config["constants"]) {
         debug.applyOverrides(config["constants"] as Record<string, unknown>, context);
     }
+    exec._initModule(context);
     // Immediate data is read-only, so it is bound untracked.
     exec._bindConfigResources(config, context);
 
@@ -417,7 +414,7 @@ export function detectRaces(
     const grid = normalizeDim(dispatchCount);
     context.setVariable("@num_workgroups", new VectorData(grid, vec3u));
 
-    const wgSize = workgroupSize(kernelFn.node, context);
+    const wgSize = exec._workgroupSize(kernelFn, context);
     const workgroupId = new VectorData([0, 0, 0], vec3u);
     const workgroupIndex = new ScalarData(0, u32);
     context.setVariable("@workgroup_id", workgroupId);
@@ -429,9 +426,6 @@ export function detectRaces(
     const races: RaceReport[] = [];
     const errors: string[] = [];
 
-    // One scheduler run per workgroup. NOTE: `var<workgroup>` memory should be
-    // re-initialized between workgroups; a production version would re-run the
-    // relevant initializers here.
     for (let wz = 0; wz < grid[2]; ++wz) {
         for (let wy = 0; wy < grid[1]; ++wy) {
             for (let wx = 0; wx < grid[0]; ++wx) {
@@ -441,8 +435,9 @@ export function detectRaces(
                 workgroupIndex.value = wx + (wy + wz * grid[1]) * grid[0];
 
                 const tracker = new MemoryTracker();
-                bindResources(exec, context, kernelRefl, bindGroups, tracker);
-                wrapWorkgroupVars(context, tracker);
+                exec._initWorkgroup(context);
+                exec._bindResources(bindGroups, kernelRefl, context);
+                wrapTrackedBuffers(context, tracker);
 
                 const invocations: Invocation[] = [];
                 for (let lz = 0, li = 0; lz < wgSize[2]; ++lz) {
@@ -480,7 +475,7 @@ function makeInvocation(
     // clone() makes a child context: locals and the per-lane builtins live here,
     // while storage/workgroup buffers and functions resolve through the parent —
     // so every invocation shares the same backing memory. Critical for races.
-    const ctx = base.clone();
+    const ctx = debug.exec._invocationContext(base);
     ctx.createVariable("@local_invocation_id", new VectorData([...localId], vec3u));
     ctx.createVariable("@global_invocation_id", new VectorData([...globalId], vec3u));
     const localIndex = new ScalarData(index, u32);
@@ -488,16 +483,7 @@ function makeInvocation(
     ctx.createVariable("@global_invocation_index", new ScalarData(globalIndex, u32));
     debug.exec._setSubgroupBuiltins(localIndex, workgroupInvocations, ctx);
 
-    // Bind the kernel's @builtin parameters to this lane's builtin variables.
-    // TODO: handle a single struct parameter carrying multiple @builtins.
-    for (const arg of kernelFn.node.args ?? []) {
-        for (const attr of arg.attributes ?? []) {
-            if (attr.name === "builtin") {
-                const g = ctx.getVariable(`@${attr.value}`);
-                if (g !== null) ctx.variables.set(arg.name, g);
-            }
-        }
-    }
+    debug.exec._bindComputeInputs(kernelFn, ctx);
 
     const frame = debug.createStackFrame(kernelFn.node.body, ctx);
     const stack = new ExecStack();
@@ -505,79 +491,21 @@ function makeInvocation(
     return new Invocation(index, stack);
 }
 
-// Bind bindGroup resources onto the global context, using TrackedTypedData for
-// storage buffers so their accesses are recorded. Condensed from
-// WgslDebug.debugWorkgroup's binding loop.
-function bindResources(
-    exec: WgslExec, context: ExecContext, kernelRefl: any,
-    bindGroups: Record<string, Record<string, any>>, tracker: MemoryTracker,
-): void {
-    for (const set in bindGroups) {
-        for (const binding in bindGroups[set]) {
-            const entry = bindGroups[set][binding];
-            context.variables.forEach((v: any) => {
-                const node = v.node;
-                if (!node || !node.attributes) return;
-
-                let b: string | null = null;
-                let s: string | null = null;
-                for (const attr of node.attributes) {
-                    if (attr.name === "binding") b = attr.value;
-                    else if (attr.name === "group") s = attr.value;
-                }
-                if (binding !== b || set !== s) return;
-
-                const inKernel = kernelRefl && kernelRefl.resources && kernelRefl.resources.some(
-                    (r: any) => r.name === v.name &&
-                                r.group === parseInt(set) && r.binding === parseInt(binding));
-                if (!inKernel) return;
-
-                const typeInfo = exec.getTypeInfo(node.type);
-                if (entry.uniform !== undefined) {
-                    v.value = new TypedData(entry.uniform, typeInfo);          // uniforms are read-only
-                } else if (entry.texture !== undefined) {
-                    // Textures need their own access model — skipped in this prototype.
-                } else {
-                    v.value = new TrackedTypedData(entry as ArrayBuffer, typeInfo, tracker, v.name);
-                }
-            });
-        }
-    }
-}
-
-// Wrap any remaining module-global TypedData (i.e. `var<workgroup>` arrays /
-// structs) so workgroup-memory races are tracked too.
-function wrapWorkgroupVars(context: ExecContext, tracker: MemoryTracker): void {
+// Only writable buffer address spaces participate in race detection.
+function wrapTrackedBuffers(context: ExecContext, tracker: MemoryTracker): void {
     context.variables.forEach((v: any) => {
-        if (v.value instanceof TypedData && !(v.value instanceof TrackedTypedData)) {
+        if (v.node?.storage !== "storage" && v.node?.storage !== "workgroup") return;
+        if (v.value instanceof ScalarData) {
+            v.value = new TrackedTypedData(v.value.data, v.value.typeInfo, tracker, v.name);
+        } else if (v.value instanceof TypedData && !(v.value instanceof TrackedTypedData)) {
             const td = v.value as TypedData;
-            v.value = new TrackedTypedData(td.buffer, td.typeInfo, tracker, v.name);
+            v.value = new TrackedTypedData(new Uint8Array(td.buffer, td.offset, td.byteLength), td.typeInfo, tracker, v.name);
         }
     });
 }
 
 function normalizeDim(d: number[]): [number, number, number] {
     return [d[0] ?? 1, d[1] ?? 1, d[2] ?? 1];
-}
-
-function workgroupSize(fnNode: any, context: ExecContext): [number, number, number] {
-    const wg: [number, number, number] = [1, 1, 1];
-    for (const attr of fnNode.attributes ?? []) {
-        if (attr.name !== "workgroup_size") continue;
-        const vals = Array.isArray(attr.value) ? attr.value : [attr.value];
-        for (let i = 0; i < 3 && i < vals.length; ++i) {
-            const n = parseInt(vals[i]);
-            if (!isNaN(n)) {
-                wg[i] = n;
-            } else {
-                const ov = context.getVariableValue(vals[i]);   // override constant
-                if (ov instanceof ScalarData) {
-                    wg[i] = typeof ov.value === "number" ? ov.value : Number((ov.value as any)[0]);
-                }
-            }
-        }
-    }
-    return wg;
 }
 
 // -----------------------------------------------------------------------------

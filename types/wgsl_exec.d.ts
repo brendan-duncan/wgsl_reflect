@@ -1,5 +1,6 @@
 import { Node, Type, TemplateType, Let, Var, Const, If, For, While, Loop, Assign, Increment, Override, Call, BinaryOperator, LiteralExpr, Expression, VariableExpr, CallExpr, CreateExpr, ConstExpr, BitcastExpr, UnaryOperator, Function, Switch, Argument } from "./wgsl_ast.js";
 import { Data, ScalarData, ControlData } from "./wgsl_ast.js";
+import { FunctionInfo } from "./reflect/info.js";
 import { Reflect } from "./reflect/reflect.js";
 import { TypeInfo } from "./reflect/info.js";
 import { ExecContext, FunctionRef } from "./exec/exec_context.js";
@@ -18,10 +19,18 @@ export declare class WgslExec extends ExecInterface {
     resourceTable: Array<unknown>;
     constructor(ast?: Node[], context?: ExecContext);
     getVariableValue(name: string): number | number[] | null;
+    _initModule(context: ExecContext): void;
     execute(config?: Object): void;
     _bindConfigResources(config: Object | undefined, context: ExecContext): void;
     _bindPixelLocal(config: Object | undefined, context: ExecContext): void;
     _bindImmediates(config: Object | undefined, context: ExecContext): void;
+    private _privateVars;
+    private _workgroupVars;
+    _initWorkgroup(context: ExecContext): void;
+    _invocationContext(base: ExecContext): ExecContext;
+    _bindResources(bindGroups: Object, fn: FunctionInfo, context: ExecContext): void;
+    private _constants;
+    _workgroupSize(f: FunctionRef, context: ExecContext): [number, number, number];
     dispatchWorkgroups(kernel: string, dispatchCount: number | number[], bindGroups: Object, config?: Object): void;
     static readonly _breakObj: ControlData;
     static readonly _continueObj: ControlData;
@@ -30,9 +39,10 @@ export declare class WgslExec extends ExecInterface {
     getTypeInfo(type: Type | string): TypeInfo | null;
     getTypeAlign(type: TypeInfo): number;
     _setOverrides(constants: Object, context: ExecContext): void;
-    _dispatchWorkgroup(f: FunctionRef, workgroup_id: number[], context: ExecContext): void;
+    _dispatchWorkgroup(f: FunctionRef, workgroup_id: number[], context: ExecContext, workgroupSize?: [number, number, number]): void;
     _setSubgroupBuiltins(localIndex: ScalarData, workgroupInvocations: number, context: ExecContext): void;
     _dispatchExec(f: FunctionRef, context: ExecContext): void;
+    _bindComputeInputs(f: FunctionRef, context: ExecContext): void;
     getVariableName(node: Node, context: ExecContext): string | null;
     _execStatements(statements: Node[], context: ExecContext): Data | null;
     _call(node: Call, context: ExecContext): void;

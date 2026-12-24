@@ -7,8 +7,9 @@ export declare class WgslParser {
     _tokens: Token[];
     _current: number;
     _currentLine: number;
-    _deferArrayCountEval: Object[];
+    _deferArrayCountEval: (AST.ArrayType | AST.BufferType)[];
     _currentLoop: AST.Statement[];
+    private _callNames;
     _context: ParseContext;
     _exec: WgslExec;
     _forwardTypeCount: number;
@@ -88,13 +89,16 @@ export declare class WgslParser {
     _diagnostic(): AST.Diagnostic | null;
     _enable_directive(): AST.Enable;
     _requires_directive(): AST.Requires;
+    private _extensions;
     _type_alias(): AST.Alias;
     _type_decl(): AST.Type | null;
+    private _setCount;
     _buffer_type(): AST.BufferType;
     _texel_buffer_type(): AST.SamplerType;
     _binding_array_type(): AST.BindingArrayType;
     _subgroup_matrix_type(kind: string): AST.SubgroupMatrixType;
     _texture_sampler_types(): AST.SamplerType | null;
     _setTypeAttributes(type: AST.Type | null, attributes: AST.Attribute[] | null): void;
+    static readonly _numericAttributes: Set<string>;
     _attribute(): AST.Attribute[] | null;
 }

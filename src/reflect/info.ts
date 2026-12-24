@@ -373,6 +373,8 @@ export class InputInfo {
 }
 
 export class OutputInfo {
+  depthMode: string | null = null;
+  blendSrc: number | null = null;
   name: string;
   type: TypeInfo | null;
   locationType: string;
@@ -440,6 +442,7 @@ export class FunctionInfo {
   arguments: ArgumentInfo[] = [];
   returnType: TypeInfo | null = null;
   resources: VariableInfo[] = [];
+  immediates: VariableInfo[] = [];
   overrides: OverrideInfo[] = [];
   attributes: Attribute[] | null;
   /// The [x, y, z] of the @workgroup_size attribute, or null if the function

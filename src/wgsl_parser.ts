@@ -3,6 +3,7 @@ import * as AST from "./wgsl_ast.js";
 import { WgslExec } from "./wgsl_exec.js";
 import { TemplateInfo } from "./reflect/info.js";
 import { ScalarData, VectorData } from "./wgsl_ast.js";
+import { constExprValue, moduleConstants } from "./utils/const_expr.js";
 import { ParseContext } from "./ast/parse_context.js";
 
 /// Parse a sequence of tokens from the WgslScanner into an Abstract Syntax Tree (AST).
@@ -21,10 +22,11 @@ export class WgslParser {
   _tokens: Token[] = [];
   _current: number = 0;
   _currentLine: number = 1;
-  _deferArrayCountEval: Object[] = [];
+  _deferArrayCountEval: (AST.ArrayType | AST.BufferType)[] = [];
   _currentLoop: AST.Statement[] = [];
+  private _callNames = new Set<string>();
   _context = new ParseContext();
-  _exec = new WgslExec();
+  _exec: WgslExec;
   _forwardTypeCount: number = 0;
   // Comments already attached to a node, so no comment is attached twice.
   _attachedComments = new Set<Comment>();
@@ -43,39 +45,37 @@ export class WgslParser {
     this._deferArrayCountEval.length = 0;
 
     const statements: AST.Statement[] = [];
+    const functions = new Map<string, AST.Function>();
+    const calls = new Map<AST.Function, Set<string>>();
     while (!this._isAtEnd()) {
       const statement = this._global_decl_or_directive();
       if (!statement) {
+        if (!this._isAtEnd()) throw this._error(this._peek(), "Expected a declaration or directive");
         break;
       }
       statements.push(statement);
+      if (statement instanceof AST.Function) {
+        functions.set(statement.name, statement);
+        if (this._callNames.size) calls.set(statement, this._callNames);
+        this._callNames = new Set();
+      }
     }
 
-    // Since constants can be declared after they are used, and
-    // constants can be used to size arrays, defer calculating the
-    // size until after the shader has finished parsing.
-    if (this._deferArrayCountEval.length > 0) {
-      for (const arrayDecl of this._deferArrayCountEval) {
-        const arrayType = arrayDecl["arrayType"];
-        const countNode = arrayDecl["countNode"];
+    // Preserve the parser's direct call links without running reflection here.
+    for (const [fn, names] of calls) {
+      for (const name of names) {
+        const callee = functions.get(name);
+        if (callee) fn.calls.add(callee);
+      }
+    }
 
-        if (countNode instanceof AST.VariableExpr) {
-          const variable = countNode as AST.VariableExpr;
-          const name = variable.name;
-          const constant = this._context.constants.get(name);
-          if (constant) {
-            try {
-              const count = constant.constEvaluate(this._exec);
-              if (arrayType instanceof AST.BufferType) {
-                arrayType.size = parseInt(count.toString());
-              } else if (arrayType instanceof AST.BindingArrayType) {
-                arrayType.count = parseInt(count.toString());
-              } else {
-                arrayType.count = count;
-              }
-            } catch (e) {
-            }
-          }
+    if (this._deferArrayCountEval.length) {
+      const values = moduleConstants(statements);
+      for (const type of this._deferArrayCountEval) {
+        const count = constExprValue(type.countExpression, values);
+        if (count !== null) {
+          if (type instanceof AST.BufferType) type.size = count;
+          else type.count = count;
         }
       }
       this._deferArrayCountEval.length = 0;
@@ -133,6 +133,12 @@ export class WgslParser {
       this._tokens = [];
     }
     this._current = 0;
+    this._currentLine = 1;
+    this._currentLoop.length = 0;
+    this._callNames.clear();
+    this._forwardTypeCount = 0;
+    this._context = new ParseContext();
+    this._exec = new WgslExec();
     this._attachedComments.clear();
   }
 
@@ -280,6 +286,8 @@ export class WgslParser {
   }
 
   _consume(types: TokenType | TokenType[], message: string | null): Token {
+    if (types === TokenTypes.tokens.greater_than && this._check(TokenTypes.tokens.comma) &&
+        this._tokens[this._current + 1]?.templateEnd) this._advance();
     if (this._check(types)) {
       return this._advance();
     }
@@ -365,35 +373,31 @@ export class WgslParser {
     if (this._match(TokenTypes.keywords.const_assert)) {
       const assertion = this._global_assert();
       this._consume(TokenTypes.tokens.semicolon, "Expected ';'");
-      this._exec.reflection.updateAST([assertion]);
       return assertion;
     }
 
     if (this._match(TokenTypes.keywords.alias)) {
       const type = this._type_alias();
       this._consume(TokenTypes.tokens.semicolon, "Expected ';'");
-      this._exec.reflection.updateAST([type]);
+      this._exec.reflection.getTypeInfo(type.type);
       return type;
     }
 
     if (this._match(TokenTypes.keywords.diagnostic)) {
       const directive = this._diagnostic();
       this._consume(TokenTypes.tokens.semicolon, "Expected ';'");
-      this._exec.reflection.updateAST([directive]);
       return directive;
     }
 
     if (this._match(TokenTypes.keywords.requires)) {
       const requires = this._requires_directive();
       this._consume(TokenTypes.tokens.semicolon, "Expected ';'");
-      this._exec.reflection.updateAST([requires]);
       return requires;
     }
 
     if (this._match(TokenTypes.keywords.enable)) {
       const enable = this._enable_directive();
       this._consume(TokenTypes.tokens.semicolon, "Expected ';'");
-      this._exec.reflection.updateAST([enable]);
       return enable;
     }
 
@@ -407,7 +411,6 @@ export class WgslParser {
         _var.attributes = attrs;
       }
       this._consume(TokenTypes.tokens.semicolon, "Expected ';'.");
-      this._exec.reflection.updateAST([_var]);
       return _var;
     }
 
@@ -417,7 +420,6 @@ export class WgslParser {
         _override.attributes = attrs;
       }
       this._consume(TokenTypes.tokens.semicolon, "Expected ';'.");
-      this._exec.reflection.updateAST([_override]);
       return _override;
     }
 
@@ -427,7 +429,6 @@ export class WgslParser {
         _let.attributes = attrs;
       }
       this._consume(TokenTypes.tokens.semicolon, "Expected ';'.");
-      this._exec.reflection.updateAST([_let]);
       return _let;
     }
 
@@ -437,7 +438,6 @@ export class WgslParser {
         _const.attributes = attrs;
       }
       this._consume(TokenTypes.tokens.semicolon, "Expected ';'.");
-      this._exec.reflection.updateAST([_const]);
       return _const;
     }
 
@@ -446,7 +446,7 @@ export class WgslParser {
       if (_struct != null) {
         _struct.attributes = attrs;
       }
-      this._exec.reflection.updateAST([_struct]);
+      this._exec.reflection.getTypeInfo(_struct);
       return _struct;
     }
 
@@ -455,10 +455,10 @@ export class WgslParser {
       if (_fn != null) {
         _fn.attributes = attrs;
       }
-      this._exec.reflection.updateAST([_fn]);
       return _fn;
     }
 
+    if (attrs) throw this._error(this._peek(), "Expected declaration after attributes");
     return null;
   }
 
@@ -524,6 +524,7 @@ export class WgslParser {
       this._setTypeAttributes(_return, attrs);
     }
 
+    this._callNames.clear();
     const body = this._compound_statement();
 
     const endLine = this._currentLine;
@@ -537,7 +538,9 @@ export class WgslParser {
 
     this._consume(TokenTypes.tokens.brace_left, "Expected '{' for block.");
     while (!this._check(TokenTypes.tokens.brace_right)) {
+      const position = this._current;
       const statement = this._statement();
+      if (position === this._current) throw this._error(this._peek(), "Expected statement or closing brace");
       if (statement !== null) {
         statements.push(statement as AST.Statement);
       }
@@ -913,6 +916,7 @@ export class WgslParser {
       return null;
     }
 
+    this._callNames.add(name.lexeme);
     const call = this._updateNode(new AST.Call(name.lexeme, args), line);
     if (templateArgs !== null) {
       call.templateArgs = templateArgs;
@@ -1265,7 +1269,7 @@ export class WgslParser {
     // relational_expression less_than_equal shift_expression
     // relational_expression greater_than_equal shift_expression
     let expr = this._shift_expression();
-    while (this._match([
+    while (!this._peek()?.templateEnd && this._match([
         TokenTypes.tokens.less_than,
         TokenTypes.tokens.greater_than,
         TokenTypes.tokens.less_than_equal,
@@ -1535,7 +1539,7 @@ export class WgslParser {
 
   _primary_expression(): AST.Expression {
     // ident argument_expression_list?
-    if (this._match(TokenTypes.tokens.ident)) {
+    if (this._match(TokenTypes.tokens.ident) || this._match(TokenTypes.access_mode)) {
       const name = this._previous().toString();
       // Builtins called with an explicit template list, such as bufferView<T>(...)
       // or getResource<T>(...).
@@ -1561,6 +1565,7 @@ export class WgslParser {
         if (type !== null) {
           return this._updateNode(new AST.CreateExpr(type, args));
         }
+        this._callNames.add(name);
         return this._updateNode(new AST.CallExpr(name, args));
       }
       if (this._context.constants.has(name)) {
@@ -1575,7 +1580,7 @@ export class WgslParser {
     // const_literal
     if (this._match(TokenTypes.tokens.int_literal)) {
       const s = this._previous().toString();
-      let type = s.endsWith("i") || s.endsWith("i") ? AST.Type.i32 :
+      let type = s.endsWith("i") ? AST.Type.i32 :
           s.endsWith("u") || s.endsWith("U") ? AST.Type.u32 : AST.Type.x32;
       const i = parseInt(s);
       this._validateTypeRange(i, type);
@@ -1586,11 +1591,19 @@ export class WgslParser {
       return this._updateNode(new AST.LiteralExpr(new ScalarData(u, this._exec.getTypeInfo(AST.Type.u32)), AST.Type.u32));
     } else if (this._match([TokenTypes.tokens.decimal_float_literal, TokenTypes.tokens.hex_float_literal])) {
       let fs = this._previous().toString();
-      let isF16 = fs.endsWith("h");
+      const isHex = this._previous().type === TokenTypes.tokens.hex_float_literal;
+      const isF16 = fs.endsWith("h");
       if (isF16) {
         fs = fs.substring(0, fs.length - 1);
       }
-      const f = parseFloat(fs);
+      let f: number;
+      if (isHex) {
+        const [mantissa, exponent = "0"] = fs.substring(2).split(/[pP]/);
+        const [integer, fraction = ""] = mantissa.split(".");
+        f = parseInt(integer + fraction, 16) * Math.pow(2, parseInt(exponent) - 4 * fraction.length);
+      } else {
+        f = parseFloat(fs);
+      }
       this._validateTypeRange(f, isF16 ? AST.Type.f16 : AST.Type.f32);
       const type = isF16 ? AST.Type.f16 : AST.Type.f32;
       return this._updateNode(new AST.LiteralExpr(new ScalarData(f, this._exec.getTypeInfo(type)), type));
@@ -1629,7 +1642,7 @@ export class WgslParser {
     const templateArgs: AST.Type[] = [];
     do {
       templateArgs.push(this._type_decl());
-    } while (this._match(TokenTypes.tokens.comma));
+    } while (this._match(TokenTypes.tokens.comma) && !this._check(TokenTypes.tokens.greater_than));
     this._consume(TokenTypes.tokens.greater_than, "Expected '>'.");
     return templateArgs;
   }
@@ -1931,7 +1944,7 @@ export class WgslParser {
       } else {
         storage = this._consume(TokenTypes.storage_class, "Expected storage_class.").toString();
       }
-      if (this._match(TokenTypes.tokens.comma)) {
+      if (this._match(TokenTypes.tokens.comma) && !this._check(TokenTypes.tokens.greater_than)) {
         access = this._consume(TokenTypes.access_mode, "Expected access_mode.").toString();
       }
       this._consume(TokenTypes.tokens.greater_than, "Expected '>'.");
@@ -1995,19 +2008,20 @@ export class WgslParser {
   }
 
   _enable_directive(): AST.Enable {
-    // enable ident semicolon
-    const name = this._consume(TokenTypes.tokens.ident, "identity expected.");
-    return this._updateNode(new AST.Enable(name.toString()));
+    const names = this._extensions();
+    return this._updateNode(new AST.Enable(names[0], names));
   }
 
   _requires_directive(): AST.Requires {
-    // requires extension [, extension]* semicolon
-    const extensions: string[] = [this._consume(TokenTypes.tokens.ident, "identity expected.").toString()];
-    while (this._match(TokenTypes.tokens.comma)) {
-      const name = this._consume(TokenTypes.tokens.ident, "identity expected.");
-      extensions.push(name.toString());
-    }
-    return this._updateNode(new AST.Requires(extensions));
+    return this._updateNode(new AST.Requires(this._extensions()));
+  }
+
+  private _extensions(): string[] {
+    const names: string[] = [];
+    do {
+      names.push(this._consume(TokenTypes.tokens.name, "Expected an extension name").lexeme);
+    } while (this._match(TokenTypes.tokens.comma) && !this._check(TokenTypes.tokens.semicolon));
+    return names;
   }
 
   _type_alias(): AST.Alias {
@@ -2113,7 +2127,7 @@ export class WgslParser {
       if (this._match(TokenTypes.tokens.less_than)) {
         format = this._type_decl();
         access = null;
-        if (this._match(TokenTypes.tokens.comma)) {
+        if (this._match(TokenTypes.tokens.comma) && !this._check(TokenTypes.tokens.greater_than)) {
           access = this._consume(TokenTypes.access_mode, "Expected access_mode for pointer").toString();
         }
         this._consume(TokenTypes.tokens.greater_than, "Expected '>' for type.");
@@ -2130,7 +2144,7 @@ export class WgslParser {
       this._consume(TokenTypes.tokens.comma, "Expected ',' for pointer.");
       const decl = this._type_decl();
       let access: string | null = null;
-      if (this._match(TokenTypes.tokens.comma)) {
+      if (this._match(TokenTypes.tokens.comma) && !this._check(TokenTypes.tokens.greater_than)) {
         access = this._consume(TokenTypes.access_mode, "Expected access_mode for pointer").toString();
       }
       this._consume(TokenTypes.tokens.greater_than, "Expected '>' for pointer.");
@@ -2153,43 +2167,39 @@ export class WgslParser {
         if (this._context.aliases.has(format.name)) {
           format = this._context.aliases.get(format.name).type;
         }
-        let count: string = "";
-        if (this._match(TokenTypes.tokens.comma)) {
-          countNode = this._shift_expression();
-          // If we can't evaluate the node, defer evaluating it until after the shader has
-          // finished being parsed, because const statements can be declared **after** they
-          // are used.
-          try {
-            count = countNode.constEvaluate(this._exec).toString();
-            countNode = null;
-          } catch (e) {
-            count = "1";
-          }
+        countInt = 0;
+        if (this._match(TokenTypes.tokens.comma) && !this._check(TokenTypes.tokens.greater_than)) {
+          countNode = this._short_circuit_or_expression();
         }
         this._consume(TokenTypes.tokens.greater_than, "Expected '>' for array.");
-        countInt = count ? parseInt(count) : 0;
       }
       const arrayType = this._updateNode(new AST.ArrayType(array.toString(), attrs, format, countInt));
-      if (countNode) {
-        this._deferArrayCountEval.push({ arrayType, countNode });
-      }
+      if (countNode) this._setCount(arrayType, countNode);
       return arrayType;
     }
 
     return null;
   }
 
+  private _setCount(type: AST.ArrayType | AST.BufferType, expr: AST.Expression) {
+    type.countExpression = expr;
+    try {
+      const value = expr.constEvaluate(this._exec);
+      if (value instanceof ScalarData) {
+        if (type instanceof AST.BufferType) type.size = value.value;
+        else type.count = value.value;
+        return;
+      }
+    } catch {
+      // The expression may depend on later declarations or pipeline overrides.
+    }
+    this._deferArrayCountEval.push(type);
+  }
+
   _buffer_type(): AST.BufferType {
-    // buffer (less_than element_count_expression greater_than)?
     const bufferType = this._updateNode(new AST.BufferType(0));
     if (this._match(TokenTypes.tokens.less_than)) {
-      const sizeNode = this._shift_expression();
-      try {
-        bufferType.size = parseInt(sizeNode.constEvaluate(this._exec).toString());
-      } catch (e) {
-        // The size may be a const declared after it's used.
-        this._deferArrayCountEval.push({ arrayType: bufferType, countNode: sizeNode });
-      }
+      this._setCount(bufferType, this._short_circuit_or_expression());
       this._consume(TokenTypes.tokens.greater_than, "Expected '>' for buffer.");
     }
     return bufferType;
@@ -2211,12 +2221,8 @@ export class WgslParser {
     const format = this._type_decl();
     const arrayType = this._updateNode(new AST.BindingArrayType(null, format, 0));
     if (this._match(TokenTypes.tokens.comma)) {
-      const countNode = this._shift_expression();
-      try {
-        arrayType.count = parseInt(countNode.constEvaluate(this._exec).toString());
-      } catch (e) {
-        // The count may be a const declared after it's used.
-        this._deferArrayCountEval.push({ arrayType, countNode });
+      if (!this._check(TokenTypes.tokens.greater_than)) {
+        this._setCount(arrayType, this._short_circuit_or_expression());
       }
     }
     this._consume(TokenTypes.tokens.greater_than, "Expected '>' for binding_array.");
@@ -2270,6 +2276,11 @@ export class WgslParser {
     if (this._match(TokenTypes.storage_texture_type)) {
       const sampler = this._previous();
       this._consume(TokenTypes.tokens.less_than, "Expected '<' for sampler type.");
+      if (this._check([TokenTypes.keywords.f32, TokenTypes.keywords.u32, TokenTypes.keywords.i32])) {
+        const sampleType = this._type_decl();
+        this._consume(TokenTypes.tokens.greater_than, "Expected '>' for formatless storage texture.");
+        return this._updateNode(new AST.SamplerType(sampler.lexeme, sampleType, null));
+      }
       const format = this._consume(TokenTypes.texel_format, "Invalid texel format.").toString();
       this._consume(TokenTypes.tokens.comma, "Expected ',' after texel format.");
       const access = this._consume(TokenTypes.access_mode, "Expected access mode for storage texture type.").toString();
@@ -2287,9 +2298,13 @@ export class WgslParser {
     type.attributes = attributes;
   }
 
+  static readonly _numericAttributes = new Set([
+    "align", "size", "stride", "binding", "group", "location", "id", "workgroup_size",
+    "color", "blend_src", "input_attachment_index"
+  ]);
+
   _attribute(): AST.Attribute[] | null {
-    // attr ident paren_left (literal_or_ident comma)* literal_or_ident paren_right
-    // attr ident
+    // Keep token text for API compatibility and parse numeric arguments for evaluation.
 
     let attributes: AST.Attribute[] = [];
 
@@ -2300,18 +2315,20 @@ export class WgslParser {
       );
       const attr = this._updateNode(new AST.Attribute(name.toString(), null));
       if (this._match(TokenTypes.tokens.paren_left)) {
-        // literal_or_ident
-        attr.value = this._consume(TokenTypes.literal_or_ident, "Expected attribute value").toString();
-        if (this._check(TokenTypes.tokens.comma)) {
-          this._advance();
-          do {
-            const v = this._consume(TokenTypes.literal_or_ident, "Expected attribute value").toString();
-            if (!Array.isArray(attr.value)) {
-              attr.value = [attr.value as string];
-            }
-            attr.value.push(v);
-          } while (this._match(TokenTypes.tokens.comma));
-        }
+        const values: string[] = [];
+        const numeric = WgslParser._numericAttributes.has(attr.name);
+        do {
+          const start = this._current;
+          if (numeric) {
+            const expr = this._short_circuit_or_expression();
+            if (start === this._current) throw this._error(this._peek(), "Expected attribute expression");
+            attr.expressions.push(expr);
+          } else {
+            this._consume(TokenTypes.literal_or_ident, "Expected attribute value");
+          }
+          values.push(this._tokens.slice(start, this._current).map(t => t.lexeme).join(""));
+        } while (this._match(TokenTypes.tokens.comma) && !this._check(TokenTypes.tokens.paren_right));
+        attr.value = values.length === 1 ? values[0] : values;
         this._consume(TokenTypes.tokens.paren_right, "Expected ')'");
       }
       attributes.push(attr);

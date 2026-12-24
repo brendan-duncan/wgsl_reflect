@@ -306,6 +306,7 @@ export declare class Token {
     readonly line: number;
     readonly start: number;
     readonly end: number;
+    templateEnd: boolean;
     leadingComments: Comment[] | null;
     constructor(type: TokenType, lexeme: string, line: number, start: number, end: number);
     toString(): string;
@@ -319,6 +320,8 @@ export declare class WgslScanner {
     private _start;
     private _current;
     private _line;
+    private _pending;
+    private _depth;
     private _comments;
     private _pendingComments;
     constructor(source?: string);
@@ -333,6 +336,7 @@ export declare class WgslScanner {
     _isNumeric(c: string): boolean;
     _isAlphaNumeric(c: string): boolean;
     _isWhitespace(c: string): boolean;
+    private _isLineBreak;
     _advance(amount?: number): string;
     _peekAhead(offset?: number): string;
     _addToken(type: TokenType): void;

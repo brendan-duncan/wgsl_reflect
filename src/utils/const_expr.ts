@@ -13,7 +13,7 @@ import * as AST from "../wgsl_ast.js";
 /// the given module-scope constants. Returns null if it can't be resolved.
 export function constExprValue(
   expr: AST.Expression | null,
-  consts: Map<string, number>
+  consts: Pick<Map<string, number>, "get">
 ): number | null {
   if (!expr) {
     return null;
@@ -22,7 +22,7 @@ export function constExprValue(
     return literalValue(expr);
   }
   if (expr instanceof AST.ConstExpr) {
-    return constExprValue(expr.initializer, consts);
+    return consts.get(expr.name) ?? constExprValue(expr.initializer, consts);
   }
   if (expr instanceof AST.VariableExpr) {
     if (expr.postfix) {
@@ -33,14 +33,35 @@ export function constExprValue(
   if (expr instanceof AST.CreateExpr) {
     // `i32(4)` / `u32(N)` -- a cast around a constant.
     const args = expr.args ?? [];
-    return args.length === 1 ? constExprValue(args[0], consts) : null;
+    const value = args.length === 1 ? constExprValue(args[0], consts) : null;
+    if (value === null) return null;
+    if (expr.type?.name === "i32") return value | 0;
+    if (expr.type?.name === "u32") return value >>> 0;
+    return value;
+  }
+  if (expr instanceof AST.CallExpr) {
+    const args = expr.args.map(arg => constExprValue(arg, consts));
+    if (args.includes(null)) return null;
+    switch (expr.name) {
+      case "min": return Math.min(...args);
+      case "max": return Math.max(...args);
+      case "clamp": return Math.max(args[1], Math.min(args[0], args[2]));
+      case "select": return args[2] ? args[1] : args[0];
+      case "abs": return Math.abs(args[0]);
+    }
   }
   if (expr instanceof AST.UnaryOperator) {
     const v = constExprValue(expr.right, consts);
     if (v === null) {
       return null;
     }
-    return expr.operator === "-" ? -v : expr.operator === "+" ? v : null;
+    switch (expr.operator) {
+      case "-": return -v;
+      case "+": return v;
+      case "~": return ~v;
+      case "!": return Number(!v);
+      default: return null;
+    }
   }
   if (expr instanceof AST.BinaryOperator) {
     const a = constExprValue(expr.left, consts);
@@ -52,10 +73,19 @@ export function constExprValue(
       case "+": return a + b;
       case "-": return a - b;
       case "*": return a * b;
-      case "/": return b === 0 ? null : a / b;
+      case "/": return b === 0 ? null : Number.isInteger(a) && Number.isInteger(b) ? Math.trunc(a / b) : a / b;
       case "%": return b === 0 ? null : a % b;
       case "<<": return a << b;
-      case ">>": return a >> b;
+      case ">>": return a >= 0 ? a >>> b : a >> b;
+      case "&": return a & b;
+      case "|": return a | b;
+      case "^": return a ^ b;
+      case "==": return Number(a === b);
+      case "!=": return Number(a !== b);
+      case "<": return Number(a < b);
+      case "<=": return Number(a <= b);
+      case ">": return Number(a > b);
+      case ">=": return Number(a >= b);
       default: return null;
     }
   }
@@ -74,32 +104,51 @@ export function literalValue(expr: AST.LiteralExpr): number | null {
   return null;
 }
 
-/// The [x, y, z] of the function's @workgroup_size attribute, or null if it
-/// doesn't have one. Omitted dimensions are 1, as are dimensions given by an
-/// identifier that isn't in `consts`, such as an override with no default
-/// value, whose size is only known at pipeline creation.
-export function workgroupSizeOf(
-  fn: AST.Function,
-  consts: Map<string, number>
-): [number, number, number] | null {
-  for (const attr of fn.attributes ?? []) {
-    if (attr.name !== "workgroup_size") {
-      continue;
-    }
-    // The attribute value is unparsed token text: a single string for
-    // @workgroup_size(8), an array of strings for @workgroup_size(8, 4).
-    const value = attr.value;
-    if (value === null) {
-      return [1, 1, 1];
-    }
-    const parts = Array.isArray(value) ? value : [value];
-    const dims: number[] = [1, 1, 1];
-    for (let i = 0; i < 3 && i < parts.length; ++i) {
-      const raw = parts[i];
-      const n = Number(raw);
-      dims[i] = Number.isFinite(n) ? n : (consts.get(String(raw)) ?? 1);
-    }
-    return [dims[0], dims[1], dims[2]];
+// Resolve initializer dependencies once in declaration order where possible.
+// Both the interpreter and reflection need constants before their first use.
+export function orderedConstants(nodes: AST.Node[]): (AST.Const | AST.Override)[] {
+  const pending = new Map<string, AST.Const | AST.Override>();
+  const ordered: (AST.Const | AST.Override)[] = [];
+  for (const n of nodes) {
+    if (n instanceof AST.Const || n instanceof AST.Override) pending.set(n.name, n);
   }
-  return null;
+  function visit(n: AST.Const | AST.Override) {
+    pending.delete(n.name);
+    n.value?.search(expr => {
+      if (expr instanceof AST.VariableExpr || expr instanceof AST.ConstExpr) {
+        const dependency = pending.get(expr.name);
+        if (dependency) visit(dependency);
+      }
+    });
+    ordered.push(n);
+  }
+  for (const n of pending.values()) visit(n);
+  return ordered;
+}
+
+export function moduleConstants(nodes: AST.Node[], values = new Map<string, number>()) {
+  for (const n of orderedConstants(nodes)) {
+    const value = constExprValue(n.value, values);
+    if (value !== null) values.set(n.name, value);
+  }
+  return values;
+}
+
+export function attributeNumber(attr: AST.Attribute, index: number,
+    consts: Pick<Map<string, number>, "get">): number | null {
+  const expr = attr.expressions?.[index];
+  if (expr) return constExprValue(expr, consts);
+  const raw = Array.isArray(attr.value) ? attr.value[index] : index === 0 ? attr.value : null;
+  if (raw == null) return null;
+  const n = Number(raw.replace(/[iu]$/, ""));
+  return Number.isFinite(n) ? n : consts.get(raw) ?? null;
+}
+
+// Reflection uses override defaults. Dispatch supplies the pipeline values.
+export function workgroupSizeOf(fn: AST.Function, consts: Pick<Map<string, number>, "get">):
+    [number, number, number] | null {
+  const attr = fn.attributes?.find(a => a.name === "workgroup_size");
+  if (!attr) return null;
+  const dim = (i: number) => attributeNumber(attr, i, consts) ?? 1;
+  return [dim(0), dim(1), dim(2)];
 }

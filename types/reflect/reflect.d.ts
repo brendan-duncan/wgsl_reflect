@@ -1,9 +1,13 @@
-import { Type, Struct, Alias, Node, Function, Expression, Argument, Member, Attribute } from "../wgsl_ast.js";
+import { Type, Struct, Alias, Node, Function, Argument, Member, Attribute } from "../wgsl_ast.js";
 import { FunctionInfo, VariableInfo, AliasInfo, OverrideInfo, StructInfo, TypeInfo, MemberInfo, OutputInfo, InputInfo, EntryFunctions } from "./info.js";
 declare class _FunctionResources {
     node: Function;
-    resources: VariableInfo[] | null;
-    inUse: boolean;
+    dependencies: Set<VariableInfo | _FunctionResources>;
+    types: Set<Type>;
+    overrides: Set<OverrideInfo>;
+    table: Map<string, TypeInfo>;
+    callers: _FunctionResources[];
+    pending: number;
     info: FunctionInfo | null;
     constructor(node: Function);
 }
@@ -29,19 +33,19 @@ export declare class Reflect {
     _types: Map<Type, TypeInfo>;
     _functions: Map<string, _FunctionResources>;
     _constValues: Map<string, number>;
-    _recordConstValue(name: string, value: Expression | null): void;
+    private _aliases;
+    private _structs;
+    private _overrides;
+    private _resources;
+    private _globals;
     _isStorageTexture(type: TypeInfo): boolean;
     updateAST(ast: Node[]): void;
     getFunctionInfo(name: string): FunctionInfo | null;
     getStructInfo(name: string): StructInfo | null;
     getOverrideInfo(name: string): OverrideInfo | null;
     _markStructsInUse(type: TypeInfo): void;
-    _findResourceTableUsage(): void;
-    _addCalls(fn: Function, calls: Set<FunctionInfo>): void;
+    private _analyzeFunctions;
     findResource(group: number, binding: number, entry?: string): VariableInfo;
-    _findResource(name: string): VariableInfo | null;
-    _markStructsFromAST(type: Type): void;
-    _findResources(fn: Node, isEntry: boolean): VariableInfo[];
     getBindGroups(): Array<VariableInfo[]>;
     _getOutputs(type: Type, outputs?: OutputInfo[] | undefined): OutputInfo[];
     _getStructOutputs(struct: Struct, outputs: OutputInfo[]): void;
@@ -50,6 +54,8 @@ export declare class Reflect {
     _getStructInputs(struct: Struct, inputs: InputInfo[]): void;
     _getInputInfo(node: Member | Argument): InputInfo | null;
     _parseString(s: string | string[]): string;
+    private _location;
+    private _outputMetadata;
     _parseInt(s: string | string[]): number | string;
     _getAlias(name: string): TypeInfo | null;
     _getComment(node: Node): string | null;

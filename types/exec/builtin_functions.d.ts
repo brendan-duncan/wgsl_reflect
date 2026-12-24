@@ -115,6 +115,7 @@ export declare class BuiltinFunctions {
     _texel(texture: TextureData, x: number, y: number, layer: number, level: number, addrU: string, addrV: string): number[];
     _filterSlice(texture: TextureData, u: number, v: number, layer: number, level: number, sampler: SamplerData | null): number[];
     _filterMip(texture: TextureData, u: number, v: number, layer: number, level: number, sampler: SamplerData | null, r?: number | null): number[];
+    private _compatible;
     _sampleTexture(texture: TextureData, u: number, v: number, layer: number, lod: number, sampler: SamplerData | null, r?: number | null): number[];
     _cubeFaceUV(x: number, y: number, z: number): {
         face: number;

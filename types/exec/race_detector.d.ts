@@ -34,7 +34,7 @@ export declare class MemoryTracker {
 export declare class TrackedTypedData extends TypedData {
     private _tracker;
     private _bufferId;
-    constructor(data: ArrayBuffer, typeInfo: TypeInfo, tracker: MemoryTracker, bufferId: string);
+    constructor(data: ArrayBuffer | ArrayBufferView, typeInfo: TypeInfo, tracker: MemoryTracker, bufferId: string);
     setDataValue(exec: ExecInterface, value: Data, postfix: Expression | null, context: ExecContext): void;
     getSubData(exec: ExecInterface, postfix: Expression | null, context: ExecContext): Data | null;
     private _range;

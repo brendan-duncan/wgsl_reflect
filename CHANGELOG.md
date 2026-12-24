@@ -13,7 +13,18 @@
 - `chromium_experimental_framebuffer_fetch`: `@color(N)` fragment inputs, given to the debugger as `color<N>`.
 - `chromium_internal_input_attachments`: `input_attachment<T>` (`Reflect.inputAttachments`) and `inputAttachmentLoad`.
 
+### Changed
+- Reflection analyzes the call graph once per module and deduplicates texture and sampler relationships.
+- Numeric attributes retain their source tokens in `value` and expose parsed `expressions`. The scanner emits minus as a separate token. Forward array counts are numbers.
+- Entry points report transitive overrides and `immediates`. Outputs expose `depthMode` and `blendSrc`.
+- Node.js package imports select the ESM or CommonJS bundle automatically. The CommonJS file now uses the `.cjs` extension.
+
 ### Fixed
+- Resolve lexical scopes, forward constant expressions, chained indexing, switch selectors, and resource table usage. Reject unexpected module tokens and unterminated block comments.
+- Parse numeric attribute expressions, extension lists, trailing commas, hexadecimal floats, WGSL line breaks, and nested template delimiters.
+- Share binding and workgroup-size resolution across execution, debugging, and race detection. Support compute input structs and isolate private, workgroup, and function state.
+- Respect typed-array binding ranges, copy only the assigned composite value, and use binary16 storage for half-precision data.
+- Honor texture view subresources and sampler defaults. Support draft formatless storage texture lookups and bindless filterability checks.
 - Execution of integer built-ins: `countOneBits` no longer hangs when the top bit is set, and `firstLeadingBit`, `firstTrailingBit`, `extractBits`, and `insertBits` follow the WGSL spec.
 - Execution of scalars used the type of the initializing literal instead of the declared type.
 - Execution of untyped vector constructors such as `vec2(1, 2)`, and consts of them, always made an `f32` vector.

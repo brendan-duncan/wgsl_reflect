@@ -47,10 +47,10 @@ class _MatrixMemory {
         this.components = isVector ? parseInt(format.name.substring(3)) : 1;
         this.scalarSize = this.scalar === "f16" ? 2 : 4;
         this.stride = arrayInfo.stride || this.scalarSize * this.components;
-        this.view = new DataView(data.buffer);
-        this.base = data.offset;
+        this.view = new DataView(data.buffer, data.offset, data.byteLength);
+        this.base = 0;
         const arrayElements = arrayInfo.count > 0 ? arrayInfo.count
-            : Math.floor((data.buffer.byteLength - data.offset) / this.stride);
+            : Math.floor((data.byteLength) / this.stride);
         this.packedBytes = (elementType === "i8" || elementType === "u8") && this.scalarSize === 4;
         this.length = arrayElements * this.components * (this.packedBytes ? 4 : 1);
     }

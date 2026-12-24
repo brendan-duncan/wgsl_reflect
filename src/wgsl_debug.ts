@@ -6,8 +6,7 @@ import { Command, StatementCommand, CallExprCommand, GotoCommand, BlockCommand,
         ContinueTargetCommand, ContinueCommand, BreakCommand, BreakTargetCommand } from "./exec/command.js";
 import { StackFrame } from "./exec/stack_frame.js";
 import { ExecStack } from "./exec/exec_stack.js";
-import { ScalarData, VectorData, MatrixData, TypedData, VoidData, ArrayType, LiteralExpr, Data } from "./wgsl_ast.js";
-import { makeResourceValue } from "./exec/resource_binding.js";
+import { ScalarData, VectorData, MatrixData, TypedData, VoidData, Data } from "./wgsl_ast.js";
 import { StructInfo, TypeInfo, FunctionInfo } from "./reflect/info.js";
 import { VectorTypeSize } from "./utils/matrix.js";
 
@@ -39,7 +38,8 @@ export const QUAD_RENDEZVOUS_BUILTINS: Set<string> = new Set([
 interface BindingEntry {
     texture?: unknown;
     descriptor?: unknown;
-    uniform?: ArrayBuffer;
+    uniform?: ArrayBuffer | ArrayBufferView;
+    filterable?: boolean;
     // A GPUSamplerDescriptor (compareFunction, magFilter, addressMode*, ...).
     sampler?: Record<string, unknown>;
     view?: unknown;
@@ -48,7 +48,7 @@ interface BindingEntry {
 }
 
 // A binding_array is bound with an array of entries, one per element.
-type BindGroupEntry = BindingEntry | BindingEntry[];
+type BindGroupEntry = BindingEntry | BindingEntry[] | ArrayBuffer | ArrayBufferView;
 
 // Per-invocation inputs to a render-stage entry point, keyed by pipeline
 // semantic: builtins by name ("vertex_index") and @location(n) attributes by
@@ -122,15 +122,18 @@ export class WgslDebug {
     }
 
     startDebug(): void {
+        this._entryContext = null;
         this._execStack = new ExecStack();
         const state = this._createState(this._exec.ast, this._exec.context);
         this._execStack.states.push(state);
     }
 
+    private _entryContext: ExecContext | null = null;
+
     get context(): ExecContext {
         const state = this.currentState;
         if (state === null) {
-            return this._exec.context;
+            return this._entryContext ?? this._exec.context;
         }
         return state.context;
     }
@@ -264,34 +267,13 @@ export class WgslDebug {
     }
 
     _setOverrides(constants: Record<string, unknown>, context: ExecContext): void {
-        for (const k in constants) {
-            const v = constants[k];
-            const override = this._exec.reflection.getOverrideInfo(k);
-            if (override !== null) {
-                if (override.type === null) {
-                    context.setVariable(k, this._exec._untypedOverrideValue(k, v as number, context));
-                } else if (override.type.name === "u32" || override.type.name === "i32" || override.type.name === "f32" || override.type.name === "f16") {
-                    context.setVariable(k, new ScalarData(v as number, override.type));
-                } else if (override.type.name === "bool") {
-                    context.setVariable(k, new ScalarData(v ? 1 : 0, override.type));
-                } else if (override.type.name === "vec2" || override.type.name === "vec3" || override.type.name === "vec4" ||
-                    override.type.name === "vec2f" || override.type.name === "vec3f" || override.type.name === "vec4f" ||
-                    override.type.name === "vec2i" || override.type.name === "vec3i" || override.type.name === "vec4i" ||
-                    override.type.name === "vec2u" || override.type.name === "vec3u" || override.type.name === "vec4u" ||
-                    override.type.name === "vec2h" || override.type.name === "vec3h" || override.type.name === "vec4h") {
-                    context.setVariable(k, new VectorData(v as number[], override.type));
-                } else {
-                    console.error(`Invalid constant type for ${k}`);
-                }
-            } else {
-                console.error(`Override ${k} does not exist in the shader.`);
-            }
-        }
+        this._exec._setOverrides(constants, context);
     }
 
     debugWorkgroup(kernel: string, dispatchId: number[], 
         dispatchCount: number | number[], bindGroups: Record<string, Record<string, BindGroupEntry>>, config?: Record<string, unknown>): boolean {
 
+        this._entryContext = null;
         this._execStack = new ExecStack();
 
         const context = this._exec.context;
@@ -305,13 +287,7 @@ export class WgslDebug {
             this._setOverrides(constants, context);
         }
 
-        // Use this to debug the top level statements, otherwise call _execStatements.
-        /*const state = new _ExecState(this._exec.context);
-        this._execStack.states.push(state);
-        for (const statement of this._exec.ast) {
-            state.commands.push(new Command(CommandType.Statement, statement));
-        }*/
-        this._exec._execStatements(this._exec.ast, context);
+        this._exec._initModule(context);
 
         const kernelFn = context.getFunction(kernel);
         if (!kernelFn) {
@@ -374,54 +350,7 @@ export class WgslDebug {
     _bindResources(bindGroups: Record<string, Record<string, BindGroupEntry>>,
         refl: FunctionInfo, context: ExecContext): void {
 
-        for (const set in bindGroups) {
-            for (const binding in bindGroups[set]) {
-                const entry = bindGroups[set][binding] as BindingEntry;
-
-                context.variables.forEach((v) => {
-                    const node = v.node;
-                    if (node?.attributes) {
-                        let b = null;
-                        let s = null;
-                        for (const attr of node.attributes) {
-                            if (attr.name === "binding") {
-                                b = attr.value;
-                            } else if (attr.name === "group") {
-                                s = attr.value;
-                            }
-                        }
-                        if (binding === b && set === s) {
-                            let found = false;
-                            for (const resource of refl.resources) {
-                                if (resource.name === v.name && resource.group === parseInt(set) && resource.binding === parseInt(binding)) {
-                                    found = true;
-                                    break;
-                                }
-                            }
-                            if (found) {
-                                const typeInfo = this._exec.getTypeInfo(node.type);
-                                // A texture, sampler, texel buffer, or binding_array of them.
-                                const resource = makeResourceValue(typeInfo, entry);
-                                if (resource !== null) {
-                                    v.value = resource;
-                                } else if (entry.uniform !== undefined) {
-                                    v.value = new TypedData(entry.uniform, typeInfo);
-                                } else {
-                                    if (typeInfo.isStruct || typeInfo.isArray) {
-                                        v.value = new TypedData(entry as unknown as ArrayBuffer, typeInfo);
-                                    } else {
-                                        const arrayType = new ArrayType(`array<${node.type.name}>`, [], node.type, 1)
-                                        let i32 = this._exec.getTypeInfo('i32');
-                                        const index = new AST.ArrayIndex(new AST.LiteralExpr(new ScalarData(new Int32Array([0]), i32), AST.Type.u32));
-                                        v.value = new TypedData(entry as unknown as ArrayBuffer, this._exec.getTypeInfo(arrayType)).getSubData(this._exec, index, null);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-        }
+        this._exec._bindResources(bindGroups, refl, context);
     }
 
     // Debug a single @vertex shader invocation.
@@ -465,6 +394,7 @@ export class WgslDebug {
     _debugStage(entry: string, stage: string, inputs: StageInputs,
         bindGroups: Record<string, Record<string, BindGroupEntry>>, config?: Record<string, unknown>): boolean {
 
+        this._entryContext = null;
         this._execStack = new ExecStack();
         this._returnValue = null;
         this._discarded = false;
@@ -480,7 +410,7 @@ export class WgslDebug {
 
         // Execute module-scope statements (global consts, etc.) and register
         // function declarations into the context.
-        this._exec._execStatements(this._exec.ast, context);
+        this._exec._initModule(context);
 
         const entryFn = context.getFunction(entry);
         if (!entryFn) {
@@ -500,9 +430,10 @@ export class WgslDebug {
 
         this._bindResources(bindGroups, entryRefl, context);
         this._exec._bindConfigResources(config, context);
-        this._bindStageInputs(entryFn, inputs, context);
+        this._entryContext = context.clone();
+        this._bindStageInputs(entryFn, inputs, this._entryContext);
 
-        const state = this._createState(entryFn.node.body, context);
+        const state = this._createState(entryFn.node.body, this._entryContext);
         this._execStack.states.push(state);
         return true;
     }
@@ -549,7 +480,7 @@ export class WgslDebug {
     _inputKey(attributes: AST.Attribute[] | null): string | null {
         for (const attr of attributes ?? []) {
             if (attr.name === "color") {
-                return `color${attr.value}`;
+                return "color" + this._exec.reflection._getAttributeNum(attributes, "color", 0);
             }
         }
         const { builtin, location } = this._inputSemantic(attributes);
@@ -564,7 +495,7 @@ export class WgslDebug {
                 if (attr.name === "builtin") {
                     builtin = attr.value as string;
                 } else if (attr.name === "location") {
-                    location = attr.value as string;
+                    location = String(this._exec.reflection._getAttributeNum(attributes, "location", 0));
                 }
             }
         }
@@ -787,6 +718,7 @@ export class WgslDebug {
     // Returns true if execution is not finished, false if execution is complete.
     stepNext(stepInto = true): boolean {
         if (!this._execStack) {
+            this._entryContext = null;
             this._execStack = new ExecStack();
             const state = this._createState(this._exec.ast, this._exec.context);
             this._execStack.states.push(state);
@@ -826,11 +758,11 @@ export class WgslDebug {
                     }
                     continue; // it's not a custom function, step over it
                 }
-                const fnState = this._createState(fn.node.body, state.context.clone(), state);
+                const fnState = this._createState(fn.node.body, state.context.module.clone(), state);
 
                 for (let ai = 0; ai < fn.node.args.length; ++ai) {
                     const arg = fn.node.args[ai];
-                    const value = this._exec._argumentValue(arg, node.args[ai], fnState.context);
+                    const value = this._exec._argumentValue(arg, node.args[ai], state.context);
                     fnState.context.createVariable(arg.name, value, arg);
                 }
 
@@ -849,11 +781,11 @@ export class WgslDebug {
                     const fn = state.context.getFunction(node.name);
                     // We want to step into custom functions, not directly execute them
                     if (fn) {
-                        const fnState = this._createState(fn.node.body, state.context.clone(), state);
+                        const fnState = this._createState(fn.node.body, state.context.module.clone(), state);
 
                         for (let ai = 0; ai < fn.node.args.length; ++ai) {
                             const arg = fn.node.args[ai];
-                            const value = this._exec._argumentValue(arg, node.args[ai], fnState.context);
+                            const value = this._exec._argumentValue(arg, node.args[ai], state.context);
                             fnState.context.createVariable(arg.name, value, arg);
                         }
 
@@ -1036,50 +968,7 @@ export class WgslDebug {
     }
 
     _dispatchWorkgroup(f: FunctionRef, workgroup_id: number[], context: ExecContext): boolean {
-        const workgroupSize = [1, 1, 1];
-        for (const attr of f.node.attributes) {
-            if (attr.name === "workgroup_size") {
-                if (Array.isArray(attr.value)) {
-                    if (attr.value.length > 0) {
-                        // The value could be an override constant
-                        const v = context.getVariableValue(attr.value[0]);
-                        if (v instanceof ScalarData) {
-                            workgroupSize[0] = v.value;
-                        } else {
-                            workgroupSize[0] = parseInt(attr.value[0]);
-                        }
-                    }
-                    if (attr.value.length > 1) {
-                        const v = context.getVariableValue(attr.value[1]);
-                        if (v instanceof ScalarData) {
-                            workgroupSize[1] = v.value;
-                        } else {
-                            workgroupSize[1] = parseInt(attr.value[1]);
-                        }
-                    }
-                    if (attr.value.length > 2) {
-                        const v = context.getVariableValue(attr.value[2]);
-                        if (v instanceof ScalarData) {
-                            workgroupSize[2] = v.value;
-                        } else {
-                            workgroupSize[2] = parseInt(attr.value[2]);
-                        }
-                    }
-                } else {
-                    const v = context.getVariableValue(attr.value);
-                    if (v instanceof ScalarData) {
-                        workgroupSize[0] = v.value;
-                    } else if (v instanceof VectorData) {
-                        workgroupSize[0] = v.data[0];
-                        workgroupSize[1] = v.data.length > 1 ? v.data[1] : 1;
-                        workgroupSize[2] = v.data.length > 2 ? v.data[2] : 1;
-                    } else {
-                        workgroupSize[0] = parseInt(attr.value);
-                    }
-                }
-            }
-        }
-
+        const workgroupSize = this._exec._workgroupSize(f, context);
         const vec3u = this._exec.typeInfo["vec3u"];
         const u32 = this._exec.typeInfo["u32"];
         context.setVariable("@workgroup_size", new VectorData(workgroupSize, vec3u));
@@ -1139,20 +1028,9 @@ export class WgslDebug {
     }
 
     _dispatchExec(f: FunctionRef, context: ExecContext) {
-        // Update any built-in input args.
-        // TODO: handle input structs.
-        for (const arg of f.node.args) {
-            for (const attr of arg.attributes) {
-                if (attr.name === "builtin") {
-                    const globalName = `@${attr.value}`;
-                    const globalVar = context.getVariable(globalName);
-                    if (globalVar !== null) {
-                        context.variables.set(arg.name, globalVar);
-                    }
-                }
-            }
-        }
-
+        context = context.clone();
+        this._entryContext = context;
+        this._exec._bindComputeInputs(f, context);
         const state = this._createState(f.node.body, context);
         this._execStack.states.push(state);
     }

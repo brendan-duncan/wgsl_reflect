@@ -10,12 +10,17 @@ import { FunctionInfo, VariableInfo, AliasInfo, OverrideInfo, PointerInfo,
   StructInfo, TypeInfo, MemberInfo, ArrayInfo, TemplateInfo, BufferInfo, BindingArrayInfo, SubgroupMatrixInfo, OutputInfo,
   InputInfo, ArgumentInfo, ResourceType, EntryFunctions } from "./info.js";
 import { isArray } from "../utils/cast.js";
-import { constExprValue, workgroupSizeOf } from "../utils/const_expr.js";
+import { attributeNumber, moduleConstants, workgroupSizeOf } from "../utils/const_expr.js";
  
 class _FunctionResources {
   node: Function;
-  resources: VariableInfo[] | null = null;
-  inUse: boolean = false;
+  // Keep the original order of first use, including calls interleaved with references.
+  dependencies = new Set<VariableInfo | _FunctionResources>();
+  types = new Set<Type>();
+  overrides = new Set<OverrideInfo>();
+  table = new Map<string, TypeInfo>();
+  callers: _FunctionResources[] = [];
+  pending = 0;
   info: FunctionInfo | null = null;
   constructor(node: Function) {
     this.node = node;
@@ -68,14 +73,11 @@ export class Reflect {
   /// evaluated, used to resolve things like @workgroup_size(SIZE).
   _constValues: Map<string, number> = new Map();
 
-  /// Record the value of a module-scope const or override, if it can be
-  /// statically evaluated. An override with no default value is not recorded.
-  _recordConstValue(name: string, value: Expression | null): void {
-    const v = constExprValue(value, this._constValues);
-    if (v !== null) {
-      this._constValues.set(name, v);
-    }
-  }
+  private _aliases = new Map<string, TypeInfo>();
+  private _structs = new Map<string, StructInfo>();
+  private _overrides = new Map<string, OverrideInfo>();
+  private _resources = new Map<string, VariableInfo>();
+  private _globals = new Map<string, Var | Override>();
 
   _isStorageTexture(type: TypeInfo): boolean {
     if (type instanceof BindingArrayInfo) {
@@ -90,15 +92,7 @@ export class Reflect {
   }
 
   updateAST(ast: Node[]): void {
-    // Module-scope const and override values are recorded first, because
-    // attribute arguments like @binding(N) or @align(N) can reference them and
-    // are read by the passes below.
-    for (const node of ast) {
-      if (node instanceof Const || node instanceof Override) {
-        this._recordConstValue(node.name, node.value);
-      }
-    }
-
+    moduleConstants(ast, this._constValues);
     for (const node of ast) {
       if (node instanceof Function) {
         this._functions.set(node.name, new _FunctionResources(node as Function));
@@ -109,7 +103,8 @@ export class Reflect {
       if (node instanceof Struct) {
         const info = this.getTypeInfo(node as Struct, null);
         if (info instanceof StructInfo) {
-          this.structs.push(info as StructInfo);
+          this.structs.push(info);
+          this._structs.set(info.name, info);
         }
       }
     }
@@ -119,6 +114,7 @@ export class Reflect {
         const info = this._getAliasInfo(node as Alias);
         info.comment = this._getComment(node);
         this.aliases.push(info);
+        this._aliases.set(info.name, info.type);
         continue;
       }
 
@@ -129,6 +125,7 @@ export class Reflect {
         const info = new OverrideInfo(v.name, type, v.attributes, id);
         info.comment = this._getComment(v);
         this.overrides.push(info);
+        this._overrides.set(info.name, info);
         continue;
       }
 
@@ -257,13 +254,11 @@ export class Reflect {
         this._functions.get(node.name)!.info = fn;
 
         if (stage) {
-          this._functions.get(node.name)!.inUse = true;
           fn.inUse = true;
           fn.inputs = this._getInputs(node.args);
           fn.outputs = this._getOutputs(node.returnType);
           this.entry[stage.name].push(fn);
         }
-        fn.resources = this._findResources(node, !!stage);
 
         fn.arguments = node.args.map((arg) => {
           const info = new ArgumentInfo(arg.name, this.getTypeInfo(arg.type, arg.attributes), arg.attributes);
@@ -277,44 +272,7 @@ export class Reflect {
       }
     }
 
-    for (const fn of this._functions.values()) {
-      if (fn.info) {
-        fn.info.inUse = fn.inUse;
-        this._addCalls(fn.node, fn.info.calls);
-      }
-    }
-
-    this._findResourceTableUsage();
-
-    for (const fn of this._functions.values()) {
-      fn.node.search((node) => {
-        if (node instanceof Attribute) {
-          if (node.value) {
-            if (isArray(node.value)) {
-              for (const value of node.value) {
-                for (const override of this.overrides) {
-                  if (value === override.name) {
-                    fn.info?.overrides.push(override);
-                  }
-                }
-              }
-            } else {
-              for (const override of this.overrides) {
-                if (node.value === override.name) {
-                  fn.info?.overrides.push(override);
-                }
-              }
-            }
-          }
-        } else if (node instanceof VariableExpr) {
-          for (const override of this.overrides) {
-            if (node.name === override.name) {
-              fn.info?.overrides.push(override);
-            }
-          }
-        }
-      });
-    }
+    this._analyzeFunctions(ast);
 
     for (const u of this.uniforms) {
       this._markStructsInUse(u.type);
@@ -325,30 +283,15 @@ export class Reflect {
   }
 
   getFunctionInfo(name: string): FunctionInfo | null {
-    for (const fn of this.functions) {
-      if (fn.name == name) {
-        return fn;
-      }
-    }
-    return null;
+    return this._functions.get(name)?.info ?? null;
   }
 
   getStructInfo(name: string): StructInfo | null {
-    for (const s of this.structs) {
-      if (s.name == name) {
-        return s;
-      }
-    }
-    return null;
+    return this._structs.get(name) ?? null;
   }
 
   getOverrideInfo(name: string): OverrideInfo | null {
-    for (const o of this.overrides) {
-      if (o.name == name) {
-        return o;
-      }
-    }
-    return null;
+    return this._overrides.get(name) ?? null;
   }
 
   _markStructsInUse(type: TypeInfo) {
@@ -356,6 +299,7 @@ export class Reflect {
       return;
     }
     if (type.isStruct) {
+      if ((type as StructInfo).inUse) return;
       (type as StructInfo).inUse = true;
       if ((type as StructInfo).members) {
         for (const m of (type as StructInfo).members) {
@@ -376,96 +320,143 @@ export class Reflect {
     }
   }
 
-  // Find the functions that use the resource table, directly or through a
-  // function they call, and the resource types they access in it.
-  _findResourceTableUsage(): void {
-    const direct = new Map<FunctionInfo, TypeInfo[]>();
+  // Collect each function's direct dependencies once. Resolve callee summaries
+  // bottom-up, without recursing down every path through a shared subgraph.
+  private _analyzeFunctions(ast: Node[]) {
+    for (const list of [this.uniforms, this.storage, this.textures, this.samplers,
+        this.texelBuffers, this.inputAttachments, this.pixelLocal, this.immediates]) {
+      for (const resource of list) this._resources.set(resource.name, resource);
+    }
+    for (const n of ast) if (n instanceof Var || n instanceof Override) this._globals.set(n.name, n);
+    const relations = new Map<VariableInfo, Set<VariableInfo>>();
+    const relate = (a: VariableInfo, b: VariableInfo) => {
+      if (!relations.has(a)) relations.set(a, new Set(a.relations));
+      relations.get(a).add(b);
+    };
+
+    for (const fn of this._functions.values()) fn.callers.length = 0;
+    const ready: _FunctionResources[] = [];
+    const reachable: _FunctionResources[] = [];
     for (const fn of this._functions.values()) {
-      if (!fn.info) {
-        continue;
-      }
-      const types: TypeInfo[] = [];
-      let uses = false;
-      fn.node.search((node) => {
-        if (node instanceof CallExpr && (node.name === "getResource" || node.name === "hasResource")) {
-          uses = true;
-          if (node.templateType) {
-            types.push(this.getTypeInfo(node.templateType, null));
+      const info = fn.info;
+      if (!info) continue;
+      // updateAST can add declarations to an existing reflection.
+      fn.dependencies.clear();
+      fn.overrides.clear();
+      fn.table.clear();
+      fn.types.clear();
+      fn.pending = 0;
+      fn.node.calls.clear();
+      info.calls.clear();
+      info.inUse = !!info.stage;
+      if (info.stage) reachable.push(fn);
+      const scopes = [new Set(fn.node.args.map(a => a.name))];
+      const local = (name: string) => scopes.some(scope => scope.has(name));
+      const referenced = new Set<string>();
+      const reference = (name: string) => {
+        if (referenced.has(name)) return;
+        referenced.add(name);
+        const resource = this._resources.get(name);
+        if (resource) fn.dependencies.add(resource);
+        const override = this._overrides.get(name);
+        if (override) fn.overrides.add(override);
+        const global = this._globals.get(name);
+        if (global) {
+          const visit = (node: Node) => {
+            if (node instanceof VariableExpr) reference(node.name);
+          };
+          global.value?.search(visit);
+          if (global.type instanceof ArrayType || global.type instanceof BufferType) {
+            global.type.countExpression?.search(visit);
           }
         }
-      });
-      if (uses) {
-        direct.set(fn.info, types);
-      }
-    }
-
-    for (const info of this.functions) {
-      const seen = new Set<FunctionInfo>();
-      const types = new Map<string, TypeInfo>();
-      const visit = (f: FunctionInfo) => {
-        if (seen.has(f)) {
-          return;
-        }
-        seen.add(f);
-        const d = direct.get(f);
-        if (d) {
-          info.usesResourceTable = true;
-          for (const t of d) {
-            if (!types.has(t.getTypeName())) {
-              types.set(t.getTypeName(), t);
+      };
+      fn.node.search(node => {
+        if (node instanceof _BlockStart) {
+          scopes.push(new Set());
+        } else if (node instanceof _BlockEnd) {
+          scopes.pop();
+        } else if (node instanceof Var || node instanceof Let || node instanceof Const) {
+          scopes[scopes.length - 1].add(node.name);
+          if (node.type) fn.types.add(node.type);
+        } else if (node instanceof CreateExpr || node instanceof Argument) {
+          if (node.type) fn.types.add(node.type);
+        } else if (node instanceof Attribute) {
+          for (const expr of node.expressions) {
+            expr.search(n => { if (n instanceof VariableExpr) reference(n.name); });
+          }
+        } else if (node instanceof VariableExpr) {
+          if (!local(node.name)) reference(node.name);
+        } else if (node instanceof CallExpr || node instanceof Call) {
+          const callee = this._functions.get(node.name);
+          if (callee) {
+            fn.node.calls.add(callee.node);
+            info.calls.add(callee.info);
+            fn.dependencies.add(callee);
+          } else if (node.templateType && (node.name === "getResource" || node.name === "hasResource")) {
+            const type = this.getTypeInfo(node.templateType);
+            fn.table.set(type.getTypeName(), type);
+          } else if (node.name.startsWith("textureSample") || node.name.startsWith("textureGather")) {
+            const index = node.name === "textureGather" && node.args.length > 3 &&
+                !(node.args[0] instanceof VariableExpr && this._resources.get(node.args[0].name)?.resourceType === ResourceType.Texture) ? 1 : 0;
+            const a = node.args[index], b = node.args[index + 1];
+            if (a instanceof VariableExpr && b instanceof VariableExpr && !local(a.name) && !local(b.name)) {
+              const texture = this._resources.get(a.name);
+              const sampler = this._resources.get(b.name);
+              if (texture?.resourceType === ResourceType.Texture && sampler?.resourceType === ResourceType.Sampler) {
+                relate(texture, sampler);
+                relate(sampler, texture);
+              }
             }
           }
         }
-        for (const c of f.calls) {
-          visit(c);
+      });
+      for (const dep of fn.dependencies) {
+        if (dep instanceof _FunctionResources) {
+          dep.callers.push(fn);
+          fn.pending++;
         }
-      };
-      visit(info);
-      info.resourceTableTypes = [...types.values()];
-    }
-  }
-
-  _addCalls(fn: Function, calls: Set<FunctionInfo>, ) {
-    for (const call of fn.calls) {
-      const info = this._functions.get(call.name)?.info;
-      if (info) {
-        calls.add(info);
       }
+      if (!fn.pending) ready.push(fn);
+    }
+    for (const [resource, related] of relations) resource.relations = [...related];
+
+    for (const fn of ready) {
+      const resources = new Set<VariableInfo>();
+      const immediates = new Set<VariableInfo>();
+      for (const dep of fn.dependencies) {
+        if (dep instanceof VariableInfo) {
+          (dep.resourceType === ResourceType.Immediate ? immediates : resources).add(dep);
+        } else {
+          for (const r of dep.info.resources) resources.add(r);
+          for (const r of dep.info.immediates) immediates.add(r);
+          for (const o of dep.overrides) fn.overrides.add(o);
+          for (const [key, t] of dep.table) fn.table.set(key, t);
+        }
+      }
+      fn.info.resources = [...resources];
+      fn.info.immediates = [...immediates];
+      fn.info.overrides = [...fn.overrides];
+      fn.info.resourceTableTypes = [...fn.table.values()];
+      fn.info.usesResourceTable = fn.table.size > 0;
+      for (const caller of fn.callers) if (--caller.pending === 0) ready.push(caller);
+    }
+    if (ready.length !== this._functions.size) throw new Error("Recursive WGSL function call");
+    const seen = new Set<_FunctionResources>();
+    for (const fn of reachable) {
+      if (seen.has(fn)) continue;
+      seen.add(fn);
+      fn.info.inUse = true;
+      for (const type of fn.types) this._markStructsInUse(this.getTypeInfo(type));
+      for (const dep of fn.dependencies) if (dep instanceof _FunctionResources) reachable.push(dep);
+      for (const r of fn.info.immediates) this._markStructsInUse(r.type);
     }
   }
 
   /// Find a resource by its group and binding.
   findResource(group: number, binding: number, entry?: string) {
     if (entry) {
-      for (const fn of this.entry.compute) {
-        if (fn.name === entry) {
-          for (const r of fn.resources) {
-            if (r.group == group && r.binding == binding) {
-              return r;
-            }
-          }
-        }
-      }
-
-      for (const fn of this.entry.vertex) {
-        if (fn.name === entry) {
-          for (const r of fn.resources) {
-            if (r.group == group && r.binding == binding) {
-              return r;
-            }
-          }
-        }
-      }
-
-      for (const fn of this.entry.fragment) {
-        if (fn.name === entry) {
-          for (const r of fn.resources) {
-            if (r.group == group && r.binding == binding) {
-              return r;
-            }
-          }
-        }
-      }
+      return this.getFunctionInfo(entry)?.resources.find(r => r.group === group && r.binding === binding) ?? null;
     }
 
     for (const u of this.uniforms) {
@@ -499,155 +490,6 @@ export class Reflect {
       }
     }
     return null;
-  }
-
-  _findResource(name: string): VariableInfo | null {
-    for (const u of this.uniforms) {
-      if (u.name == name) {
-        return u;
-      }
-    }
-    for (const s of this.storage) {
-      if (s.name == name) {
-        return s;
-      }
-    }
-    for (const t of this.textures) {
-      if (t.name == name) {
-        return t;
-      }
-    }
-    for (const s of this.samplers) {
-      if (s.name == name) {
-        return s;
-      }
-    }
-    for (const t of this.texelBuffers) {
-      if (t.name == name) {
-        return t;
-      }
-    }
-    for (const t of this.inputAttachments) {
-      if (t.name == name) {
-        return t;
-      }
-    }
-    for (const t of this.pixelLocal) {
-      if (t.name == name) {
-        return t;
-      }
-    }
-    return null;
-  }
-  
-  _markStructsFromAST(type: Type) {
-    const info = this.getTypeInfo(type, null);
-    this._markStructsInUse(info);
-  }
-
-  _findResources(fn: Node, isEntry: boolean): VariableInfo[] {
-    const resources: any[] = [];
-    const self = this;
-    const varStack: any[] = [];
-    fn.search((node) => {
-      if (node instanceof _BlockStart) {
-        varStack.push({});
-      } else if (node instanceof _BlockEnd) {
-        varStack.pop();
-      } else if (node instanceof Var) {
-        const v = node as Var;
-        if (isEntry && v.type !== null) {
-          this._markStructsFromAST(v.type);
-        }
-        if (varStack.length > 0) {
-          varStack[varStack.length - 1][v.name] = v;
-        }
-      } else if (node instanceof CreateExpr) {
-        const c = node as CreateExpr;
-        if (isEntry && c.type !== null) {
-          this._markStructsFromAST(c.type);
-        }
-      } else if (node instanceof Let) {
-        const v = node as Let;
-        if (isEntry && v.type !== null) {
-          this._markStructsFromAST(v.type);
-        }
-        if (varStack.length > 0) {
-          varStack[varStack.length - 1][v.name] = v;
-        }
-      } else if (node instanceof VariableExpr) {
-        const v = node as VariableExpr;
-        // Check to see if the variable is a local variable before checking to see if it's
-        // a resource.
-        if (varStack.length > 0) {
-          const varInfo = varStack[varStack.length - 1][v.name];
-          if (varInfo) {
-            return;
-          }
-        }
-        const varInfo = self._findResource(v.name);
-        if (varInfo) {
-          resources.push(varInfo);
-        }
-      } else if (node instanceof CallExpr) {
-        const c = node as CallExpr;
-        const callFn = self._functions.get(c.name);
-        if (callFn) {
-          if (isEntry) {
-            callFn.inUse = true;
-          }
-          (fn as Function).calls.add(callFn.node);
-          // force the recursion to mark the structures
-          callFn.resources = self._findResources(callFn.node, isEntry);
-          resources.push(...callFn.resources);
-        }
-        if (c.name === "textureSample") {
-          if (c.args.length >= 2) {
-            const textureArg = c.args[0];
-            let texture = null;
-            if (textureArg instanceof VariableExpr) {
-              const varInfo = self._findResource(textureArg.name);
-              if (varInfo && varInfo.resourceType === ResourceType.Texture) {
-                texture = varInfo;
-              }
-            }
-            const samplerArg = c.args[1];
-            let sampler = null;
-            if (samplerArg instanceof VariableExpr) {
-              const varInfo = self._findResource(samplerArg.name);
-              if (varInfo && varInfo.resourceType === ResourceType.Sampler) {
-                sampler = varInfo;
-              }
-            }
-
-            if (texture && sampler) {
-              if (texture.relations === null) {
-                texture.relations = [];
-              }
-              texture.relations.push(sampler);
-
-              if (sampler.relations === null) {
-                sampler.relations = [];
-              }
-              sampler.relations.push(texture);
-            }
-          }
-        }
-      } else if (node instanceof Call) {
-        const c = node as Call;
-        const callFn = self._functions.get(c.name);
-        if (callFn) {
-          if (isEntry) {
-            callFn.inUse = true;
-          }
-          (fn as Function).calls.add(callFn.node);
-          // force the recursion to mark the structures
-          callFn.resources = self._findResources(callFn.node, isEntry);
-          resources.push(...callFn.resources);
-        }
-      }
-    });
-    return [...new Map(resources.map(r => [r.name, r])).values()];
   }
 
   getBindGroups(): Array<VariableInfo[]> {
@@ -735,13 +577,14 @@ export class Reflect {
           this._getAttribute(m, "location") || this._getAttribute(m, "builtin");
         if (location !== null) {
           const typeInfo = this.getTypeInfo(m.type, m.type.attributes);
-          const locationValue = this._parseInt(location.value);
+          const locationValue = this._location(location);
           const info = new OutputInfo(
             m.name,
             typeInfo,
             location.name,
             locationValue
           );
+          this._outputMetadata(info, location, m.attributes);
           outputs.push(info);
         }
       }
@@ -754,8 +597,9 @@ export class Reflect {
       this._getAttribute(type, "builtin");
     if (location !== null) {
       const typeInfo = this.getTypeInfo(type, type.attributes);
-      const locationValue = this._parseInt(location.value);
+      const locationValue = this._location(location);
       const info = new OutputInfo("", typeInfo, location.name, locationValue);
+      this._outputMetadata(info, location, type.attributes);
       return info;
     }
     return null;
@@ -806,7 +650,7 @@ export class Reflect {
     if (location !== null) {
       const interpolation = this._getAttribute(node, "interpolate");
       const type = this.getTypeInfo(node.type, node.attributes);
-      const locationValue = this._parseInt(location.value);
+      const locationValue = this._location(location);
       const info = new InputInfo(node.name, type, location.name, locationValue);
       if (interpolation !== null) {
         info.interpolation = this._parseString(interpolation.value);
@@ -823,6 +667,19 @@ export class Reflect {
     return s;
   }
 
+  private _location(attr: Attribute) {
+    return attr.name === "builtin" ? this._parseString(attr.value) :
+      attributeNumber(attr, 0, this._constValues) ?? this._parseInt(attr.value);
+  }
+
+  private _outputMetadata(output: OutputInfo, location: Attribute, attributes: Attribute[]) {
+    if (output.location === "frag_depth" && Array.isArray(location.value)) {
+      output.depthMode = location.value[1] ?? null;
+    }
+    const blend = attributes?.find(a => a.name === "blend_src");
+    if (blend) output.blendSrc = attributeNumber(blend, 0, this._constValues);
+  }
+
   _parseInt(s: string | string[]): number | string {
     if (s instanceof Array) {
       s = s[0];
@@ -837,12 +694,7 @@ export class Reflect {
   }
 
   _getAlias(name: string): TypeInfo | null {
-    for (const a of this.aliases) {
-      if (a.name == name) {
-        return a.type;
-      }
-    }
-    return null;
+    return this._aliases.get(name) ?? null;
   }
 
   // The comment documenting a declaration: its leading comments, or failing
@@ -860,17 +712,7 @@ export class Reflect {
   }
 
   getTypeInfoByName(name: string): TypeInfo | null {
-    for (const s of this.structs) {
-      if (s.name == name) {
-        return s;
-      }
-    }
-    for (const a of this.aliases) {
-      if (a.name == name) {
-        return a.type;
-      }
-    }
-    return null;
+    return this._structs.get(name) ?? this._getAlias(name);
   }
 
   getTypeInfo(type: Type, attributes: Attribute[] | null = null): TypeInfo {
@@ -967,26 +809,18 @@ export class Reflect {
   }
 
   _updateTypeInfo(type: TypeInfo) {
+    if (type instanceof StructInfo) {
+      this._updateStructInfo(type);
+      return;
+    }
     const typeSize = this._getTypeSize(type);
     type.size = typeSize?.size ?? 0;
 
-    if (type instanceof ArrayInfo) {
-      if (type["format"]) {
-        const formatInfo = this._getTypeSize(type["format"]);
-        // Array stride is the maximum of the format size and alignment.
-        // In the case of a vec3f, the size is 12 bytes, but the alignment is 16 bytes.
-        // Buffer alignment is therefore 16 bytes.
-        type.stride = Math.max(formatInfo?.size ?? 0, formatInfo?.align ?? 0);
-        this._updateTypeInfo(type["format"]);
+    if (type instanceof ArrayInfo && type.format) {
+      const element = this._getTypeSize(type.format);
+      if (element) {
+        type.stride = this._getAttributeNum(type.attributes, "stride", this._roundUp(element.align, element.size));
       }
-    }
-
-    if (type instanceof PointerInfo) {
-      this._updateTypeInfo(type["format"]);
-    }
-
-    if (type instanceof StructInfo) {
-      this._updateStructInfo(type);
     }
   }
 
@@ -1004,7 +838,6 @@ export class Reflect {
         continue;
       }
 
-      const type = this._getAlias(member.type.name) ?? member.type;
       const align = sizeInfo.align;
       const size = sizeInfo.size;
       offset = this._roundUp(align, offset + lastSize);
@@ -1014,8 +847,6 @@ export class Reflect {
 
       member.offset = offset;
       member.size = size;
-
-      this._updateTypeInfo(member.type);
     }
 
     struct.size = this._roundUp(structAlign, lastOffset + lastSize);
@@ -1128,29 +959,7 @@ export class Reflect {
     }
 
     if (type instanceof StructInfo) {
-      let align = 0;
-      let size = 0;
-      // struct S     AlignOf:    max(AlignOfMember(S, M1), ... , AlignOfMember(S, MN))
-      //              SizeOf:     roundUp(AlignOf(S), OffsetOfMember(S, L) + SizeOfMember(S, L))
-      //                          Where L is the last member of the structure
-      let offset = 0;
-      let lastSize = 0;
-      let lastOffset = 0;
-      for (const m of type.members) {
-        const mi = this._getTypeSize(m);
-        if (mi !== null) {
-          align = Math.max(mi.align, align);
-          offset = this._roundUp(mi.align, offset + lastSize);
-          lastSize = mi.size;
-          lastOffset = offset;
-        }
-      }
-      size = this._roundUp(align, lastOffset + lastSize);
-
-      return new _TypeSize(
-        Math.max(explicitAlign, align),
-        Math.max(explicitSize, size)
-      );
+      return new _TypeSize(Math.max(explicitAlign, type.align), Math.max(explicitSize, type.size));
     }
 
     return null;
@@ -1219,21 +1028,7 @@ export class Reflect {
     }
     for (let a of attributes) {
       if (a.name == name) {
-        let v = a !== null && a.value !== null ? a.value : defaultValue;
-        if (v instanceof Array) {
-          v = v[0];
-        }
-        if (typeof v === "number") {
-          return v;
-        }
-        if (typeof v === "string") {
-          const n = parseInt(v);
-          // An identifier rather than a literal: resolve it from the
-          // module-scope consts, falling back to the default if it can't be
-          // statically evaluated.
-          return isNaN(n) ? (this._constValues.get(v) ?? defaultValue) : n;
-        }
-        return defaultValue;
+        return attributeNumber(a, 0, this._constValues) ?? defaultValue;
       }
     }
     return defaultValue;

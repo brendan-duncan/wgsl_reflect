@@ -175,6 +175,20 @@ with the type. A cube texture needs a `view: { dimension: "cube" }`, as in
 WebGPU. `getResource` returns a zero-filled texture, or a default sampler, when
 the index is out of bounds or the entry doesn't match.
 
+Texture data starts at the first mip and layer of the underlying texture.
+Use `view.baseMipLevel`, `view.mipLevelCount`, `view.baseArrayLayer`, and
+`view.arrayLayerCount` to restrict the visible subresources. Mip and layer
+indices in the shader are relative to that view.
+
+The [resource table proposal](https://github.com/gpuweb/gpuweb/blob/main/proposals/bindless.md)
+and [filterability proposal](https://github.com/gpuweb/gpuweb/blob/main/proposals/bindless-filterability-validation.md)
+are experimental. The interpreter matches formatless storage textures such as
+`texture_storage_2d<f32>` by channel type. Omitted sampler filters default to
+nearest. A filtering sampler paired with an unfilterable texture returns zero
+when either resource came from the table. An entry can set `filterable: true`
+to model a device with float32 filtering enabled. This affects sampling only.
+`hasResource` and `textureLoad` still use the original texture.
+
 ## Override constants
 
 WGSL `override` declarations can be supplied at dispatch time through
@@ -201,6 +215,10 @@ Override values may be numbers, booleans, or arrays for vector overrides. An
 values too.
 
 ## Reading back values
+
+A typed array binding uses only the supplied view. Its byte offset and byte
+length determine the exposed range, including the length of runtime arrays.
+The interpreter throws a `RangeError` for buffer accesses beyond that range.
 
 For storage buffers, the simplest way to read results is to inspect the
 `TypedArray` you passed in — it is mutated in place.

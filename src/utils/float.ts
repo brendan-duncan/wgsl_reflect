@@ -15,64 +15,24 @@ export function float16ToFloat32(float16: number): number {
 
 const float32View = new Float32Array(1);
 const int32View = new Int32Array(float32View.buffer);
-const float16View = new Uint16Array(1);
 
-export function float32ToFloat16(float32: number): number {
-  float32View[0] = float32;
+// Convert binary32 to binary16, rounding halfway values to the even significand.
+export function float32ToFloat16(value: number): number {
+  float32View[0] = value;
+  const bits = int32View[0];
+  const sign = (bits >>> 16) & 0x8000;
+  const exponent = (bits >>> 23) & 255;
+  const fraction = bits & 0x7fffff;
+  if (exponent === 255 && fraction) return sign | 0x7e00;
+  if (exponent > 142) return sign | 0x7c00;
+  if (exponent < 102) return sign;
 
-  const f32 = int32View[0];
-  const sign = (f32 >> 31) & 1;
-  let exponent = (f32 >> 23) & 0xff;
-  let fraction = f32 & 0x7fffff;
-
-  if (exponent === 0xff) { // Infinity or NaN
-    float16View[0] = (sign << 15) | 0x7c00 | (fraction !== 0 ? 0x0200 : 0);
-    return float16View[0];
-  }
-
-  if (exponent === 0) { // Zero or subnormal
-    if (fraction === 0) { // Zero
-      float16View[0] = sign << 15;
-      return float16View[0];
-    }
-    // Subnormal
-    fraction |= 0x800000;
-    let shift = 113;
-    while ((fraction & 0x800000) === 0) {
-      fraction <<= 1;
-      shift--;
-    }
-    exponent = 127 - shift;
-    fraction &= 0x7fffff;
-    if (exponent > 0) {
-      fraction = (fraction >> (126 - exponent)) + ((fraction >> (127 - exponent)) & 1);
-      float16View[0] = (sign << 15) | (exponent << 10) | (fraction >> 13);
-      return float16View[0];
-    } else {
-      float16View[0] = sign << 15;
-      return float16View[0];
-    }
-  }
-
-  // Normalized
-  exponent = exponent - 127 + 15;
-  if (exponent >= 31) { // Overflow
-    float16View[0] = (sign << 15) | 0x7c00;
-    return float16View[0];
-  }
-  if (exponent <= 0) { // Underflow
-    if (exponent < -10) {
-      float16View[0] = sign << 15;
-      return float16View[0];
-    }
-    fraction = (fraction | 0x800000) >> (1 - exponent);
-    float16View[0] = (sign << 15) | (fraction >> 13);
-    return float16View[0];
-  }
-
-  fraction = fraction >> 13;
-  float16View[0] = (sign << 15) | (exponent << 10) | fraction;
-  return float16View[0];
+  const subnormal = exponent < 113;
+  const significand = subnormal ? fraction | 0x800000 : fraction;
+  const shift = subnormal ? 126 - exponent : 13;
+  const bias = (1 << (shift - 1)) - 1 + ((significand >>> shift) & 1);
+  const rounded = (significand + bias) >>> shift;
+  return sign | (((subnormal ? 0 : exponent - 112) << 10) + rounded);
 }
 
 // Unsigned 11- and 10-bit floats (rg11b10ufloat): no sign bit, a 5-bit exponent

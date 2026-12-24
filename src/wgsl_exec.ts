@@ -6,6 +6,8 @@ import { Node, Type, TemplateType, Return, Break, Continue, Let, Var, Const,
     Argument, PointerType, BufferType, BindingArrayType, SubgroupMatrixType } from "./wgsl_ast.js";
 import { Data, TypedData, ScalarData, VectorData, MatrixData, PointerData, VoidData, ControlData,
     BindingArrayData, SubgroupMatrixData } from "./wgsl_ast.js";
+import { constExprValue, orderedConstants, workgroupSizeOf } from "./utils/const_expr.js";
+import { FunctionInfo } from "./reflect/info.js";
 import { Reflect } from "./reflect/reflect.js";
 import { TypeInfo, StructInfo, ArrayInfo, TemplateInfo, BufferInfo, SubgroupMatrixInfo } from "./reflect/info.js";
 import { toSubgroupMatrixElement } from "./exec/subgroup_matrix.js";
@@ -59,6 +61,10 @@ export class WgslExec extends ExecInterface {
         this.ast = ast ?? [];
         this.reflection = new Reflect();
         this.reflection.updateAST(this.ast);
+        for (const node of this.ast) {
+            if (node instanceof Var && node.storage === "private") this._privateVars.push(node);
+            if (node instanceof Var && node.storage === "workgroup") this._workgroupVars.push(node);
+        }
 
         this.context = context?.clone() ?? new ExecContext();
         this.builtins = new BuiltinFunctions(this);
@@ -123,13 +129,20 @@ export class WgslExec extends ExecInterface {
         return null;
     }
 
+    _initModule(context: ExecContext): void {
+        for (const node of orderedConstants(this.ast)) this.execStatement(node, context);
+        for (const node of this.ast) {
+            if (!(node instanceof Const || node instanceof Override)) this.execStatement(node, context);
+        }
+    }
+
     execute(config?: Object): void {
         config = config ?? {};
         if (config["constants"]) {
             this._setOverrides(config["constants"], this.context);
         }
 
-        this._execStatements(this.ast, this.context);
+        this._initModule(this.context);
     }
 
     // Binds the per-dispatch resources given in the config: immediate data and
@@ -148,12 +161,10 @@ export class WgslExec extends ExecInterface {
         if (!data) {
             return;
         }
-        const buffer: ArrayBuffer = ArrayBuffer.isView(data) ? data.buffer : data;
-        const offset = ArrayBuffer.isView(data) ? data.byteOffset : 0;
         for (const info of this.reflection.pixelLocal) {
             const v = context.getVariable(info.name);
             if (v !== null) {
-                v.value = new TypedData(buffer, info.type, offset);
+                v.value = new TypedData(data, info.type);
             }
         }
     }
@@ -165,25 +176,61 @@ export class WgslExec extends ExecInterface {
         if (!data) {
             return;
         }
-        const buffer: ArrayBuffer = ArrayBuffer.isView(data) ? data.buffer : data;
-        const offset = ArrayBuffer.isView(data) ? data.byteOffset : 0;
         for (const info of this.reflection.immediates) {
             const v = context.getVariable(info.name);
             if (v !== null) {
-                v.value = new TypedData(buffer, info.type, offset);
+                v.value = new TypedData(data, info.type);
             }
         }
     }
 
+    private _privateVars: Var[] = [];
+    private _workgroupVars: Var[] = [];
+
+    _initWorkgroup(context: ExecContext) {
+        for (const node of this._workgroupVars) this._var(node, context);
+    }
+
+    _invocationContext(base: ExecContext): ExecContext {
+        if (!this._privateVars.length) return base.clone();
+        const globals = base.clone();
+        globals.module = globals;
+        for (const node of this._privateVars) this._var(node, globals);
+        return globals.clone();
+    }
+
+    _bindResources(bindGroups: Object, fn: FunctionInfo, context: ExecContext) {
+        for (const resource of fn.resources) {
+            const entry = bindGroups[resource.group]?.[resource.binding];
+            if (entry === undefined) continue;
+            const v = context.getVariable(resource.name);
+            if (v) v.value = makeResourceValue(resource.type, entry) ?? makeBufferValue(resource.type, entry);
+        }
+    }
+
+    private _constants(context: ExecContext) {
+        return { get: (name: string) => {
+            const v = context.getVariableValue(name);
+            return v instanceof ScalarData ? v.value : this.reflection._constValues.get(name);
+        }};
+    }
+
+    _workgroupSize(f: FunctionRef, context: ExecContext) {
+        const size = workgroupSizeOf(f.node, this._constants(context)) ?? [1, 1, 1];
+        if (size.some(n => !Number.isSafeInteger(n) || n < 1)) throw new RangeError("Invalid workgroup size");
+        return size;
+    }
+
     dispatchWorkgroups(kernel: string, dispatchCount: number | number[], bindGroups: Object, config?: Object): void {
         const context = this.context.clone();
+        context.module = context;
 
         config = config ?? {};
         if (config["constants"]) {
             this._setOverrides(config["constants"], context);
         }
 
-        this._execStatements(this.ast, context);
+        this._initModule(context);
         this._bindConfigResources(config, context);
 
         const f = context.getFunction(kernel);
@@ -217,43 +264,9 @@ export class WgslExec extends ExecInterface {
             console.error(`Function ${kernel} not found in reflection data`);
         }
 
-        for (const set in bindGroups) {
-            for (const binding in bindGroups[set]) {
-                const entry = bindGroups[set][binding];
+        this._bindResources(bindGroups, kernelRefl, context);
 
-                context.variables.forEach((v) => {
-                    const node = v.node;
-                    if (node?.attributes) {
-                        let b = null;
-                        let s = null;
-                        for (const attr of node.attributes) {
-                            if (attr.name === "binding") {
-                                b = attr.value;
-                            } else if (attr.name === "group") {
-                                s = attr.value;
-                            }
-                        }
-                        if (binding === b && set === s) {
-                            let found = false;
-                            for (const resource of kernelRefl.resources) {
-                                if (resource.name === v.name && resource.group === parseInt(set) && resource.binding === parseInt(binding)) {
-                                    found = true;
-                                    break;
-                                }
-                            }
-
-                            if (found) {
-                                // A texture, sampler, texel buffer, or binding_array of
-                                // them; otherwise a uniform or storage buffer.
-                                const typeInfo = this.getTypeInfo(node.type);
-                                v.value = makeResourceValue(typeInfo, entry) ?? makeBufferValue(typeInfo, entry);
-                            }
-                        }
-                    }
-                });
-            }
-        }
-
+        const workgroupSize = this._workgroupSize(f, context);
         const workgroupId = new VectorData([0, 0, 0], vec3u);
         const workgroupIndex = new ScalarData(0, this.getTypeInfo("u32"));
         context.setVariable("@workgroup_id", workgroupId);
@@ -266,7 +279,7 @@ export class WgslExec extends ExecInterface {
                     workgroupId.data[1] = y;
                     workgroupId.data[2] = z;
                     workgroupIndex.value = wi;
-                    this._dispatchWorkgroup(f, [x, y, z], context);
+                    this._dispatchWorkgroup(f, [x, y, z], context, workgroupSize);
                 }
             }
         }
@@ -386,14 +399,15 @@ export class WgslExec extends ExecInterface {
     _setOverrides(constants: Object, context: ExecContext): void {
         for (const k in constants) {
             const v = constants[k];
-            const override = this.reflection.getOverrideInfo(k);
+            const override = this.reflection.getOverrideInfo(k) ??
+                this.reflection.overrides.find(o => o.attributes?.some(a => a.name === "id") && String(o.id) === k) ?? null;
             if (override !== null) {
                 if (override.type === null) {
-                    context.setVariable(k, this._untypedOverrideValue(k, v, context));
+                    context.createVariable(override.name, this._untypedOverrideValue(override.name, v, context));
                 } else if (WgslExec._numericScalarTypes.has(override.type.name)) {
-                    context.setVariable(k, new ScalarData(v, override.type));
+                    context.createVariable(override.name, new ScalarData(Number(v), override.type));
                 } else if (WgslExec._vectorTypes.has(override.type.name)) {
-                    context.setVariable(k, new VectorData(v, override.type));
+                    context.createVariable(override.name, new VectorData(v, override.type));
                 } else {
                     console.error(`Invalid constant type for ${k}`);
                 }
@@ -403,37 +417,9 @@ export class WgslExec extends ExecInterface {
         }
     }
 
-    _dispatchWorkgroup(f: FunctionRef, workgroup_id: number[], context: ExecContext): void {
-        const workgroupSize = [1, 1, 1];
-        for (const attr of f.node.attributes) {
-            if (attr.name === "workgroup_size") {
-                if (attr.value.length > 0) {
-                    // The value could be an override constant
-                    const v = context.getVariableValue(attr.value[0]);
-                    if (v instanceof ScalarData) {
-                        workgroupSize[0] = v.value;
-                    } else {
-                        workgroupSize[0] = parseInt(attr.value[0]);
-                    }
-                }
-                if (attr.value.length > 1) {
-                    const v = context.getVariableValue(attr.value[1]);
-                    if (v instanceof ScalarData) {
-                        workgroupSize[1] = v.value;
-                    } else {
-                        workgroupSize[1] = parseInt(attr.value[1]);
-                    }
-                }
-                if (attr.value.length > 2) {
-                    const v = context.getVariableValue(attr.value[2]);
-                    if (v instanceof ScalarData) {
-                        workgroupSize[2] = v.value;
-                    } else {
-                        workgroupSize[2] = parseInt(attr.value[2]);
-                    }
-                }
-            }
-        }
+    _dispatchWorkgroup(f: FunctionRef, workgroup_id: number[], context: ExecContext,
+        workgroupSize = this._workgroupSize(f, context)): void {
+        this._initWorkgroup(context);
 
         const vec3u = this.getTypeInfo("vec3u");
         const u32 = this.getTypeInfo("u32");
@@ -472,7 +458,7 @@ export class WgslExec extends ExecInterface {
                     localIndex.value = li;
                     globalIndex.value = globalId.data[0] + (globalId.data[1] + globalId.data[2] * gridHeight) * gridWidth;
 
-                    this._dispatchExec(f, context);
+                    this._dispatchExec(f, this._invocationContext(context));
                 }
             }
         }
@@ -489,21 +475,31 @@ export class WgslExec extends ExecInterface {
     }
 
     _dispatchExec(f: FunctionRef, context: ExecContext): void {
-        // Update any built-in input args.
-        // TODO: handle input structs.
+        this._bindComputeInputs(f, context);
+        this._execStatements(f.node.body, context);
+    }
+
+    _bindComputeInputs(f: FunctionRef, context: ExecContext) {
+        context.currentFunctionName = f.name;
+        const builtin = (arg: Argument | Struct["members"][number]) => {
+            const attr = arg.attributes?.find(a => a.name === "builtin");
+            return attr && context.getVariableValue("@" + attr.value);
+        };
         for (const arg of f.node.args) {
-            for (const attr of arg.attributes) {
-                if (attr.name === "builtin") {
-                    const globalName = `@${attr.value}`;
-                    const globalVar = context.getVariable(globalName);
-                    if (globalVar !== undefined) {
-                        context.variables.set(arg.name, globalVar);
-                    }
-                }
+            if (arg.type instanceof Struct) {
+                const info = this.getTypeInfo(arg.type) as StructInfo;
+                const data = new TypedData(new ArrayBuffer(info.size), info);
+                arg.type.members.forEach((m, i) => {
+                    const value = builtin(m);
+                    const member = info.members[i];
+                    if (value) data.setData(this, value, member.type, member.offset, context);
+                });
+                context.createVariable(arg.name, data, arg);
+            } else {
+                const value = builtin(arg);
+                if (value) context.createVariable(arg.name, value, arg);
             }
         }
-
-        this._execStatements(f.node.body, context);
     }
 
     getVariableName(node: Node, context: ExecContext): string | null {
@@ -540,10 +536,9 @@ export class WgslExec extends ExecInterface {
     }
 
     _call(node: Call, context: ExecContext): void {
-        const subContext = context.clone();
-        subContext.currentFunctionName = node.name;
-
         const f = context.getFunction(node.name);
+        const subContext = (f ? context.module : context).clone();
+        subContext.currentFunctionName = node.name;
         if (!f) {
             if (node.isBuiltin) {
                 this._callBuiltinFunction(node, subContext);
@@ -558,8 +553,8 @@ export class WgslExec extends ExecInterface {
 
         for (let ai = 0; ai < f.node.args.length; ++ai) {
             const arg = f.node.args[ai];
-            const value = this._argumentValue(arg, node.args[ai], subContext);
-            subContext.setVariable(arg.name, value, arg);
+            const value = this._argumentValue(arg, node.args[ai], context);
+            subContext.createVariable(arg.name, value, arg);
         }
 
         this._execStatements(f.node.body, subContext);
@@ -577,7 +572,7 @@ export class WgslExec extends ExecInterface {
             const ref = value.reference;
             if (ref instanceof TypedData && ref.typeInfo instanceof BufferInfo &&
                 (ref.typeInfo.size === 0 || type.size < ref.typeInfo.size)) {
-                return new PointerData(new TypedData(ref.buffer, this.getTypeInfo(type), ref.offset));
+                return new PointerData(new TypedData(ref.buffer, this.getTypeInfo(type), ref.offset, ref, type.size));
             }
         }
         return this._applyDeclaredType(value, arg.type);
@@ -679,14 +674,8 @@ export class WgslExec extends ExecInterface {
                     varData.setDataValue(this, assignValue, null, context);
                     return;
                 } else if (varData instanceof TypedData && assignValue instanceof TypedData) {
-                    if ((varData.buffer.byteLength - varData.offset) >= (assignValue.buffer.byteLength - assignValue.offset)) {
-                        if (varData.buffer.byteLength % 4 === 0) {
-                            new Uint32Array(varData.buffer, varData.offset, varData.typeInfo.size / 4).set(new Uint32Array(assignValue.buffer, assignValue.offset, assignValue.typeInfo.size / 4));
-                        } else {
-                            new Uint8Array(varData.buffer, varData.offset, varData.typeInfo.size).set(new Uint8Array(assignValue.buffer, assignValue.offset, assignValue.typeInfo.size));
-                        }
-                        return;
-                    }
+                    varData.setDataValue(this, assignValue, null, context);
+                    return;
                 }
                 console.error(`Invalid assignment. Line ${node.line}`);
                 return null;
@@ -1195,6 +1184,9 @@ export class WgslExec extends ExecInterface {
             const k = indices[i];
             data[k] = op === "=" ? rhs[i] : this._compoundAssignOp(op, data[k], rhs[i], unsigned, node);
         }
+        if (vec.halfOffset !== undefined && vec.parent instanceof TypedData) {
+            vec.parent.setData(this, vec, vec.typeInfo, vec.halfOffset, context);
+        }
         return true;
     }
 
@@ -1457,7 +1449,13 @@ export class WgslExec extends ExecInterface {
             }
 
             const typeName = node.type.name;
-            if (node.type instanceof BindingArrayType) {
+            if (node.storage === "workgroup" && node.type instanceof ArrayType && node.type.countExpression) {
+                const base = this.getTypeInfo(node.type) as ArrayInfo;
+                const count = constExprValue(node.type.countExpression, this._constants(context)) ?? base.count;
+                const info = Object.assign(new ArrayInfo(base.name, base.attributes), base,
+                    {count, size: count * base.stride});
+                value = new TypedData(new ArrayBuffer(info.size), info);
+            } else if (node.type instanceof BindingArrayType) {
                 // Filled in when its bind group entry is bound.
                 value = new BindingArrayData([], this.getTypeInfo(node.type));
             } else if (WgslExec._defaultableTypes.has(typeName) ||
@@ -2557,10 +2555,9 @@ export class WgslExec extends ExecInterface {
             return node.cachedReturnValue as Data;
         }
 
-        const subContext = context.clone();
-        subContext.currentFunctionName = node.name;
-
         const f = context.getFunction(node.name);
+        const subContext = (f ? context.module : context).clone();
+        subContext.currentFunctionName = node.name;
         if (!f) {
             if (node.isBuiltin) {
                 return this._callBuiltinFunction(node, subContext);
@@ -2577,7 +2574,7 @@ export class WgslExec extends ExecInterface {
 
         for (let ai = 0; ai < f.node.args.length; ++ai) {
             const arg = f.node.args[ai];
-            const value = this._argumentValue(arg, node.args[ai], subContext);
+            const value = this._argumentValue(arg, node.args[ai], context);
             subContext.createVariable(arg.name, value, arg);
         }
 
@@ -2945,11 +2942,12 @@ export class WgslExec extends ExecInterface {
 
         const f = context.getFunction(node.name);
         if (f) {
-            const subContext = context.clone();
+            const subContext = context.module.clone();
+            subContext.currentFunctionName = node.name;
             for (let ai = 0; ai < f.node.args.length; ++ai) {
                 const arg = f.node.args[ai];
-                const value = this._argumentValue(arg, node.args[ai], subContext);
-                subContext.setVariable(arg.name, value, arg);
+                const value = this._argumentValue(arg, node.args[ai], context);
+                subContext.createVariable(arg.name, value, arg);
             }
             return this._execStatements(f.node.body, subContext);
         }

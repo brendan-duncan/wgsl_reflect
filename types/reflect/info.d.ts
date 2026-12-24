@@ -122,6 +122,8 @@ export declare class InputInfo {
     constructor(name: string, type: TypeInfo | null, locationType: string, location: number | string);
 }
 export declare class OutputInfo {
+    depthMode: string | null;
+    blendSrc: number | null;
     name: string;
     type: TypeInfo | null;
     locationType: string;
@@ -151,6 +153,7 @@ export declare class FunctionInfo {
     arguments: ArgumentInfo[];
     returnType: TypeInfo | null;
     resources: VariableInfo[];
+    immediates: VariableInfo[];
     overrides: OverrideInfo[];
     attributes: Attribute[] | null;
     workgroupSize: [number, number, number] | null;

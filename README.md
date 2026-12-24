@@ -30,18 +30,20 @@ From NPM:
 npm install wgsl_reflect
 ```
 
-The _wgsl_reflect.module.js_ file is a self-contained roll-up of the library that can be included in your project and imported with:
+Import the package by name in Node.js and bundlers. CommonJS callers can use
+`const { WgslReflect } = require("wgsl_reflect")`. The standalone browser module
+remains available as `wgsl_reflect/wgsl_reflect.module.js`.
 
 ```javascript
-import { WgslReflect } from "wgsl_reflect/wgsl_reflect.module.js";
-// Parsees the WGSL in shaderCode, extracs information about it.
+import { WgslReflect } from "wgsl_reflect";
+// Parse the shader and reflect its interface.
 const reflect = new WgslReflect(shaderCode);
 ```
 
 ## Quick Start
 
 ```javascript
-import { WgslReflect } from "wgsl_reflect/wgsl_reflect.module.js";
+import { WgslReflect } from "wgsl_reflect";
 
 // Parsees the WGSL in shader_code, extracs information about it.
 const reflect = new WgslReflect(shaderCode);
@@ -313,9 +315,11 @@ class FunctionInfo {
   // The resources used by the function, including uniform buffers, storage buffers, textures,
   // samplers, and storage textures.
   resources: Array<VariableInfo>;
+  // Immediate data used directly or through callees. These have no bind group slot.
+  immediates: Array<VariableInfo>;
   // Attributes assigned to the function declaration.
   attributes: Attribute[] | null;
-  // The overrides referenced by the function's attributes.
+  // Overrides used by attributes, the body, callees, and referenced globals.
   overrides: Array<OverrideInfo>;
   // The [x, y, z] of the @workgroup_size attribute, or null if the function doesn't have one.
   // Omitted dimensions are 1. Consts and override default values are resolved; a dimension from
@@ -355,6 +359,10 @@ class InputInfo {
 
 // Information about a shader output.
 class OutputInfo {
+  // Optional mode from @builtin(frag_depth, less) or @builtin(frag_depth, greater).
+  depthMode: string | null;
+  // Dual-source blending index from @blend_src.
+  blendSrc: number | null;
   // The name of the output variable.
   name: string;
   // The type of the output variable.

@@ -284,22 +284,22 @@ export class TokenTypes {
     decimal_float_literal: new TokenType(
       "decimal_float_literal",
       TokenClass.token,
-      /((-?[0-9]*\.[0-9]+|-?[0-9]+\.[0-9]*)((e|E)(\+|-)?[0-9]+)?[fh]?)|(-?[0-9]+(e|E)(\+|-)?[0-9]+[fh]?)|(-?[0-9]+[fh])/
+      /(([0-9]*\.[0-9]+|[0-9]+\.[0-9]*)((e|E)(\+|-)?[0-9]+)?[fh]?)|([0-9]+(e|E)(\+|-)?[0-9]+[fh]?)|([0-9]+[fh])/
     ),
     hex_float_literal: new TokenType(
       "hex_float_literal",
       TokenClass.token,
-      /-?0x((([0-9a-fA-F]*\.[0-9a-fA-F]+|[0-9a-fA-F]+\.[0-9a-fA-F]*)((p|P)(\+|-)?[0-9]+[fh]?)?)|([0-9a-fA-F]+(p|P)(\+|-)?[0-9]+[fh]?))/
+      /0[xX]((([0-9a-fA-F]*\.[0-9a-fA-F]+|[0-9a-fA-F]+\.[0-9a-fA-F]*)((p|P)(\+|-)?[0-9]+[fh]?)?)|([0-9a-fA-F]+(p|P)(\+|-)?[0-9]+[fh]?))/
     ),
     int_literal: new TokenType(
       "int_literal",
       TokenClass.token,
-      /-?0x[0-9a-fA-F]+|0i?|-?[1-9][0-9]*i?/
+      /0[xX][0-9a-fA-F]+i?|0i?|[1-9][0-9]*i?/
     ),
     uint_literal: new TokenType(
       "uint_literal",
       TokenClass.token,
-      /0x[0-9a-fA-F]+u|0u|[1-9][0-9]*u/
+      /0[xX][0-9a-fA-F]+u|0u|[1-9][0-9]*u/
     ),
     name: new TokenType("name", TokenClass.token,  /([_\p{XID_Start}][\p{XID_Continue}]+)|([\p{XID_Start}])/u),
     //name: new TokenType("name", TokenClass.token, /[_a-zA-Z][0-9a-zA-Z_]*/),
@@ -657,6 +657,7 @@ export class Comment {
 
 /// A token parsed by the WgslScanner.
 export class Token {
+  templateEnd = false;
   /// The comments between the previous token and this one, or null if there are none.
   leadingComments: Comment[] | null = null;
 
@@ -694,6 +695,9 @@ export class WgslScanner {
   private _start = 0;
   private _current = 0;
   private _line = 1;
+  // Candidate template lists are matched at the same expression nesting depth.
+  private _pending: number[] = [];
+  private _depth = 0;
   private _comments: Comment[] = [];
   private _pendingComments: Comment[] | null = null;
 
@@ -725,8 +729,8 @@ export class WgslScanner {
     // Find the longest consecutive set of characters that match a rule.
     let lexeme = this._advance();
 
-    // Skip line-feed, adding to the line counter.
-    if (lexeme == "\n") {
+    if (this._isLineBreak(lexeme)) {
+      if (lexeme === "\r" && this._peekAhead() === "\n") this._advance();
       this._line++;
       return true;
     }
@@ -740,7 +744,7 @@ export class WgslScanner {
       // If it's a // comment, skip everything until the next line-feed.
       if (this._peekAhead() == "/") {
         const line = this._line;
-        while (!this._isAtEnd() && this._peekAhead() != "\n") {
+        while (!this._isAtEnd() && !this._isLineBreak(this._peekAhead())) {
           this._advance();
         }
         let end = this._current;
@@ -757,10 +761,11 @@ export class WgslScanner {
         let commentLevel = 1;
         while (commentLevel > 0) {
           if (this._isAtEnd()) {
-            break;
+            throw new Error("Unterminated block comment at line " + line);
           }
           lexeme = this._advance();
-          if (lexeme == "\n") {
+          if (this._isLineBreak(lexeme)) {
+            if (lexeme === "\r" && this._peekAhead() === "\n") this._advance();
             this._line++;
           } else if (lexeme == "*") {
             if (this._peekAhead() == "/") {
@@ -800,7 +805,7 @@ export class WgslScanner {
     }
 
     if (isAlpha) {
-      const matchedType = TokenTypes.keywords[lexeme];
+      const matchedType = Object.prototype.hasOwnProperty.call(TokenTypes.keywords, lexeme) && TokenTypes.keywords[lexeme];
       if (matchedType) {
         this._addToken(matchedType);
         return true;
@@ -816,72 +821,12 @@ export class WgslScanner {
     for (;;) {
       let matchedType = this._findType(lexeme);
 
-      // An exception to "longest lexeme" rule is '>>'. In the case of 1>>2, it's a
-      // shift_right.
-      // In the case of array<vec4<f32>>, it's two greater_than's (one to close the vec4,
-      // and one to close the array).
-      // Another ambiguity is '>='. In the case of vec2<i32>=vec2(1,2),
-      // it's a greather_than and an equal, not a greater_than_equal.
-      // Another ambiguity is '-'. In the case of a-2, it's a minus; in the case of a*-2, it's a -2;
-      // in the case of foo()->int, it's a ->; in the case of foo-- or --foo, it's a -- decrement.
-
-      // WGSL requires context sensitive parsing to resolve these ambiguities. Both of these cases
-      // are predicated on it the > either closing a template, or being part of an operator.
-      // The solution here is to check if there was a less_than up to some number of tokens
-      // previously, and the token prior to that is a keyword that requires a '<', then it will be
-      // split into two operators; otherwise it's a single operator.
-      const nextLexeme = this._peekAhead();
-      if (lexeme == "-" && this._tokens.length > 0) {
-        if (nextLexeme == "=") {
-          this._current++;
-          lexeme += nextLexeme;
-          this._addToken(TokenTypes.tokens.minus_equal);
-          return true;
-        }
-        if (nextLexeme == "-") {
-          this._current++;
-          lexeme += nextLexeme;
-          this._addToken(TokenTypes.tokens.minus_minus);
-          return true;
-        }
-        const ti = this._tokens.length - 1;
-        const isIdentOrLiteral = TokenTypes.literal_or_ident.includes(this._tokens[ti].type);
-        if ((isIdentOrLiteral || this._tokens[ti].type == TokenTypes.tokens.paren_right) && nextLexeme != ">") {
-          this._addToken(matchedType);
-          return true;
-        }
-      }
-      if (lexeme == ">" && (nextLexeme == ">" || nextLexeme == "=")) {
-        // Look back for the '<' this '>' closes, skipping any template that was
-        // already closed, as in subgroup_matrix_left<f32, 8, 8>>.
-        let foundLessThan = false;
-        let ti = this._tokens.length - 1;
-        let depth = 0;
-        for (let count = 0; count < 16 && ti >= 0; ++count, --ti) {
-          const type = this._tokens[ti].type;
-          if (TokenTypes.assignment_operators.includes(type) || type === TokenTypes.tokens.semicolon ||
-              type === TokenTypes.tokens.brace_left || type === TokenTypes.tokens.brace_right) {
-            break;
-          }
-          if (type === TokenTypes.tokens.greater_than) {
-            depth++;
-          } else if (type === TokenTypes.tokens.less_than) {
-            if (depth > 0) {
-              depth--;
-              continue;
-            }
-            if (ti > 0 && this._tokens[ti - 1].isArrayOrTemplateType()) {
-              foundLessThan = true;
-            }
-            break;
-          }
-        }
-        // If there was a less_than in the recent token history, then this is probably a
-        // greater_than.
-        if (foundLessThan) {
-          this._addToken(matchedType);
-          return true;
-        }
+      // Resolve template ends before maximal munch of >>, >= and >>=.
+      if (lexeme === ">" && this._pending[this._pending.length - 1] === this._depth) {
+        this._pending.pop();
+        this._addToken(TokenTypes.tokens.greater_than);
+        this._tokens[this._tokens.length - 1].templateEnd = true;
+        return true;
       }
 
       // The current lexeme may not match any rule, but some token types may be invalid for
@@ -980,7 +925,12 @@ export class WgslScanner {
   }
 
   _isWhitespace(c: string): boolean {
-    return c == " " || c == "\t" || c == "\r";
+    return c === " " || c === "\t" || c === "\u200e" || c === "\u200f" || this._isLineBreak(c);
+  }
+
+  private _isLineBreak(c: string): boolean {
+    return c === "\n" || c === "\r" || c === "\v" || c === "\f" ||
+      c === "\u0085" || c === "\u2028" || c === "\u2029";
   }
 
   _advance(amount = 0): string {
@@ -1004,6 +954,30 @@ export class WgslScanner {
   _pushToken(token: Token) {
     token.leadingComments = this._pendingComments;
     this._pendingComments = null;
+    const t = TokenTypes.tokens;
+    switch (token.type) {
+      case t.less_than: {
+        const previous = this._tokens[this._tokens.length - 1];
+        if (previous && (previous.type === t.ident || previous.type.type === TokenClass.keyword)) {
+          this._pending.push(this._depth);
+        }
+        break;
+      }
+      case t.paren_left: case t.bracket_left:
+        this._depth++;
+        break;
+      case t.paren_right: case t.bracket_right: case t.and_and: case t.or_or:
+        while (this._pending.length && this._pending[this._pending.length - 1] >= this._depth) {
+          this._pending.pop();
+        }
+        if (token.type === t.paren_right || token.type === t.bracket_right) {
+          this._depth = Math.max(0, this._depth - 1);
+        }
+        break;
+      case t.semicolon: case t.brace_left: case t.colon: case t.equal:
+        this._pending.length = this._depth = 0;
+        break;
+    }
     this._tokens.push(token);
   }
 

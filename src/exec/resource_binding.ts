@@ -50,7 +50,9 @@ export function makeResourceValue(typeInfo: TypeInfo | null, entry: any): Data |
     if (entry.texture !== undefined && entry.descriptor !== undefined) {
         // `texture` may be one buffer or an array of per-mip buffers.
         const mips = Array.isArray(entry.texture) ? entry.texture : [entry.texture];
-        return new TextureData(mips, typeInfo, entry.descriptor, entry.view ?? null);
+        const texture = new TextureData(mips, typeInfo, entry.descriptor, entry.view ?? null);
+        texture.filterable = entry.filterable;
+        return texture;
     }
 
     if (entry.sampler !== undefined) {
@@ -62,10 +64,7 @@ export function makeResourceValue(typeInfo: TypeInfo | null, entry: any): Data |
 
 // Bind a uniform ({ uniform: buffer }) or storage (the buffer itself) entry.
 export function makeBufferValue(typeInfo: TypeInfo, entry: any): Data {
-    if (entry.uniform !== undefined) {
-        return new TypedData(entry.uniform, typeInfo);
-    }
-    return new TypedData(entry, typeInfo);
+    return new TypedData(entry.uniform ?? entry, typeInfo);
 }
 
 // The view dimension of a texture entry, "1d", "2d", "2d-array", "cube",
@@ -132,7 +131,10 @@ export function resourceMatchesType(entry: any, typeInfo: TypeInfo): boolean {
     }
     const format = entry.view?.format ?? entry.descriptor.format ?? "rgba8unorm";
     if (typeName.startsWith("texture_storage")) {
-        return (typeInfo as TemplateInfo).format?.name === format;
+        const requested = (typeInfo as TemplateInfo).format?.name;
+        const usage = entry.view?.usage || entry.descriptor.usage;
+        if (usage !== undefined && !(usage & 8)) return false; // STORAGE_BINDING
+        return requested === format || requested === _formatSampleType(format);
     }
     const sampleType = _formatSampleType(format);
     if (typeName.startsWith("texture_depth")) {
@@ -154,12 +156,12 @@ export function makeDefaultResource(typeInfo: TypeInfo): Data {
     const viewDimension = _typeViewDimension(typeName);
     const layers = viewDimension.startsWith("cube") ? 6 : 1;
     const sampleType = (typeInfo as TemplateInfo).format?.name ?? "f32";
-    const format = typeName.startsWith("texture_storage") ? sampleType
+    const format = typeName.startsWith("texture_storage") && !["f32", "u32", "i32"].includes(sampleType) ? sampleType
         : typeName.startsWith("texture_depth") ? "depth32float"
         : sampleType === "u32" ? "rgba32uint"
         : sampleType === "i32" ? "rgba32sint"
         : "rgba32float";
     const dimension = viewDimension === "1d" || viewDimension === "3d" ? viewDimension : "2d";
-    const descriptor = { size: [1, 1, layers], format, dimension };
+    const descriptor = { size: [1, 1, layers], format, dimension, sampleCount: typeName.includes("multisampled") ? 4 : 1 };
     return new TextureData([new ArrayBuffer(16 * layers)], typeInfo, descriptor, null);
 }

@@ -39,6 +39,8 @@ export class FunctionRef {
 
 export class ExecContext {
     parent: ExecContext | null = null;
+    // Functions close over the module globals of this invocation.
+    module: ExecContext = this;
     variables = new Map<string, VarRef>();
     functions = new Map<string, FunctionRef>();
     // Precomputed results for quad-derivative builtins (dpdx/dpdy/fwidth, ...),
@@ -54,6 +56,7 @@ export class ExecContext {
     constructor(parent?: ExecContext) {
         if (parent) {
             this.parent = parent;
+            this.module = parent.module;
             this.currentFunctionName = parent.currentFunctionName;
         }
     }

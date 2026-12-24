@@ -114,7 +114,7 @@ export class BuiltinFunctions {
             // A runtime-sized array fills the rest of the bound buffer, unless it's
             // a bufferArrayView/bufferView, which was given a count.
             const ta = arrayData.typeInfo;
-            const count = ta.count > 0 ? ta.count : Math.floor((arrayData.buffer.byteLength - arrayData.offset) / ta.stride);
+            const count = ta.count > 0 ? ta.count : Math.floor(arrayData.byteLength / ta.stride);
             return new ScalarData(count, this.getTypeInfo("u32"));
         }
         return new ScalarData(arrayData.typeInfo.size, this.getTypeInfo("u32"));
@@ -1134,7 +1134,8 @@ export class BuiltinFunctions {
             return null;
         }
         const sampler = this._resolveSampler(node.args[textureIndex + 1], context);
-        const texels = this._gatherTexels(a.texture, a.u, a.v, a.layer, sampler);
+        const texels = this._compatible(a.texture, sampler) ?
+            this._gatherTexels(a.texture, a.u, a.v, a.layer, sampler) : Array(4).fill([0, 0, 0, 0]);
         const channel = Math.max(0, Math.min(component, 3));
         return new VectorData(texels.map((t) => t[channel]), this._gatherResultType(a.texture)!);
     }
@@ -1245,8 +1246,8 @@ export class BuiltinFunctions {
     // Filtering honors the bound sampler's descriptor: mag filter (linear /
     // nearest), mipmap filter (trilinear / nearest mip), and address modes
     // (clamp-to-edge / repeat / mirror-repeat), for 2d / 2d-array / depth-2d.
-    // Defaults (no sampler bound) are linear + clamp-to-edge. Anisotropy and
-    // per-min/mag distinction are not modeled.
+    // An omitted descriptor field defaults to nearest. A null sampler is
+    // reserved for paths with no explicit sampler (e.g. external textures).
 
     // Resolve a texture argument to its TextureData: a texture variable, an
     // element of a binding_array, or a getResource result.
@@ -1345,7 +1346,7 @@ export class BuiltinFunctions {
         const size = texture.getMipLevelSize(level);
         const w = Math.max(1, size[0]);
         const h = Math.max(1, size[1]);
-        if ((d.magFilter as string) === "nearest") {
+        if (sampler && d.magFilter !== "linear") {
             return this._texel(texture, Math.floor(u * w), Math.floor(v * h), layer, level, addrU, addrV);
         }
         const x = u * w - 0.5;
@@ -1379,7 +1380,7 @@ export class BuiltinFunctions {
         const d = sampler?.descriptor ?? {};
         const addrW = (d.addressModeW as string) ?? "clamp-to-edge";
         const depth = Math.max(1, texture.getMipLevelSize(level)[2]);
-        if ((d.magFilter as string) === "nearest") {
+        if (sampler && d.magFilter !== "linear") {
             return this._filterSlice(texture, u, v,
                 this._wrap(Math.floor(r * depth), depth, addrW), level, sampler);
         }
@@ -1394,14 +1395,27 @@ export class BuiltinFunctions {
         return c0.map((x, i) => x + (c1[i] - x) * fz);
     }
 
+    // Filterability belongs to a texture/sampler pair, not a getResource lookup.
+    // Use zero for an incompatible pair, one of the draft's dynamic-error results.
+    private _compatible(texture: TextureData, sampler: SamplerData | null): boolean {
+        if (!sampler || (!texture.fromTable && !sampler.fromTable)) return true;
+        const d = sampler.descriptor;
+        if (d.magFilter !== "linear" && d.minFilter !== "linear" && d.mipmapFilter !== "linear") return true;
+        return texture.filterable ?? !/^(r|rg|rgba)32float$|[us]int$/.test(texture.format);
+    }
+
     // Trilinear sample: filter the two bracketing mips and lerp by the fractional
     // LOD (or pick the nearest mip if mipmapFilter is "nearest"). LOD is clamped
     // to the texture's available mip range.
     _sampleTexture(texture: TextureData, u: number, v: number, layer: number, lod: number,
         sampler: SamplerData | null, r: number | null = null): number[] {
+        if (!this._compatible(texture, sampler)) return [0, 0, 0, 0];
         const maxLod = texture.mipLevelCount - 1;
+        if (sampler && lod > 0 && sampler.descriptor.minFilter !== sampler.descriptor.magFilter) {
+            sampler = new SamplerData({...sampler.descriptor, magFilter: sampler.descriptor.minFilter}, sampler.typeInfo);
+        }
         lod = Math.max(0, Math.min(lod, maxLod));
-        if ((sampler?.descriptor.mipmapFilter as string) === "nearest") {
+        if (sampler && sampler.descriptor.mipmapFilter !== "linear") {
             return this._filterMip(texture, u, v, layer, Math.round(lod), sampler, r);
         }
         const l0 = Math.floor(lod);
@@ -1453,7 +1467,7 @@ export class BuiltinFunctions {
         const h = Math.max(1, size[1]);
         const c = (tx: number, ty: number) =>
             cmp(ref, this._texel(a.texture, tx, ty, a.layer, 0, addrU, addrV)[0]) ? 1 : 0;
-        if ((d.magFilter as string) === "nearest") {
+        if (sampler && d.magFilter !== "linear") {
             return new ScalarData(c(Math.floor(a.u * w), Math.floor(a.v * h)), this.getTypeInfo("f32"));
         }
         const x = a.u * w - 0.5;
@@ -2174,10 +2188,10 @@ export class BuiltinFunctions {
         if (r === null) {
             return null;
         }
-        if (resourceMatchesType(r.entry, r.typeInfo)) {
-            return makeResourceValue(r.typeInfo, r.entry) ?? makeDefaultResource(r.typeInfo);
-        }
-        return makeDefaultResource(r.typeInfo);
+        const resource = resourceMatchesType(r.entry, r.typeInfo) ? makeResourceValue(r.typeInfo, r.entry) : null;
+        const result = resource ?? makeDefaultResource(r.typeInfo);
+        if (result instanceof TextureData || result instanceof SamplerData) result.fromTable = true;
+        return result;
     }
 
     HasResource(node: CallExpr | Call, context: ExecContext): Data | null {
@@ -2217,7 +2231,7 @@ export class BuiltinFunctions {
     // The size of a buffer<N>, which a buffer<N> parameter may have narrowed, or
     // the bound size of a runtime-sized buffer.
     _bufferLength(buffer: TypedData): number {
-        const bound = buffer.buffer.byteLength - buffer.offset;
+        const bound = buffer.byteLength;
         return buffer.typeInfo.size > 0 ? Math.min(buffer.typeInfo.size, bound) : bound;
     }
 
@@ -2252,7 +2266,7 @@ export class BuiltinFunctions {
             return new PointerData(new TypedData(new ArrayBuffer(Math.max(viewType.size, minSize)), viewType, 0));
         }
 
-        return new PointerData(new TypedData(buffer.buffer, viewType, buffer.offset + offset));
+        return new PointerData(new TypedData(buffer.buffer, viewType, buffer.offset + offset, buffer, size));
     }
 
     // The type a view has, and MinTypeSize(T). A runtime-sized T (array<E>, or a

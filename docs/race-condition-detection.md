@@ -175,7 +175,5 @@ One scheduler runs per workgroup; `detectRaces()` iterates the whole grid.
   hook.
 - **Vector components are tracked coarsely.** A swizzle such as `v.xy` is
   treated as touching the whole vector, which can over-report.
-- **Workgroup memory is not re-initialized between workgroups** in the current
-  prototype.
 - **Textures are not instrumented**; only buffer and `var<workgroup>` accesses
   are tracked.

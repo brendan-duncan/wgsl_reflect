@@ -1,3 +1,4 @@
+import { float16ToFloat32, float32ToFloat16 } from "./utils/float.js";
 import { WgslExec } from "./wgsl_exec.js";
 import { TypeInfo, PointerInfo, TemplateInfo, ArrayInfo, StructInfo, SubgroupMatrixInfo } from "./reflect/info.js";
 import { ExecContext } from "./exec/exec_context.js";
@@ -409,10 +410,12 @@ export class For extends Statement {
   }
 
   search(callback: (node: Node) => void): void {
+    callback(_BlockStart.instance);
     this.init?.search(callback);
     this.condition?.search(callback);
     this.increment?.search(callback);
     this.searchBlock(this.body, callback);
+    callback(_BlockEnd.instance);
   }
 }
 
@@ -449,8 +452,8 @@ export class Var extends Statement {
   }
 
   search(callback: (node: Node) => void): void {
-    callback(this);
     this.value?.search(callback);
+    callback(this);
   }
 }
 
@@ -514,8 +517,8 @@ export class Let extends Statement {
   }
 
   search(callback: (node: Node) => void): void {
-    callback(this);
     this.value?.search(callback);
+    callback(this);
   }
 }
 
@@ -556,8 +559,8 @@ export class Const extends Statement {
   }
 
   search(callback: (node: Node) => void): void {
-    callback(this);
     this.value?.search(callback);
+    callback(this);
   }
 }
 
@@ -594,7 +597,7 @@ export class Increment extends Statement {
   }
 
   search(callback: (node: Node) => void): void {
-    this.variable.search(callback);
+    this.variable?.search(callback);
   }
 }
 
@@ -649,7 +652,7 @@ export class Assign extends Statement {
   }
 
   search(callback: (node: Node) => void): void {
-    this.variable.search(callback);
+    this.variable?.search(callback);
     this.value.search(callback);
   }
 }
@@ -710,7 +713,8 @@ export class Loop extends Statement {
 
   search(callback: (node: Node) => void): void {
     this.searchBlock(this.body, callback);
-    this.continuing?.search(callback);
+    // The parser includes continuing in the loop body.
+    if (this.continuing && !this.body.includes(this.continuing)) this.continuing.search(callback);
   }
 }
 
@@ -735,6 +739,7 @@ export class Switch extends Statement {
 
   search(callback: (node: Node) => void): void {
     callback(this);
+    this.condition.search(callback);
     for (const node of this.cases) {
       node.search(callback);
     }
@@ -806,10 +811,12 @@ export class Return extends Statement {
  */
 export class Enable extends Statement {
   name: string;
+  extensions: string[];
 
-  constructor(name: string) {
+  constructor(name: string, extensions = [name]) {
     super();
     this.name = name;
+    this.extensions = extensions;
   }
 
   get astNodeType(): string {
@@ -894,6 +901,11 @@ export class Discard extends Statement {
 export class Break extends Statement {
   condition: Expression | null = null;
   loopId = -1;
+
+  search(callback: (node: Node) => void): void {
+    this.condition?.search(callback);
+    callback(this);
+  }
 
   get astNodeType(): string {
     return "break";
@@ -994,6 +1006,7 @@ export class ForwardType extends Type {
  * @category AST
  */
 export class BufferType extends Type {
+  countExpression: Expression | null = null;
   size: number; // Bytes; 0 for a runtime-sized buffer.
 
   constructor(size: number) {
@@ -1193,6 +1206,7 @@ export class PointerType extends Type {
  * @category AST
  */
 export class ArrayType extends Type {
+  countExpression: Expression | null = null;
   attributes: Attribute[] | null;
   format: Type | null;
   count: number;
@@ -1298,6 +1312,11 @@ export class SamplerType extends Type {
  */
 export class Expression extends Node {
   postfix: Expression | null = null;
+
+  search(callback: (node: Node) => void): void {
+    callback(this);
+    this.postfix?.search(callback);
+  }
   hasParen: boolean = false;
 
   constructor() {
@@ -1357,6 +1376,7 @@ export class CreateExpr extends Expression {
         node.search(callback);
       }
     }
+    this.postfix?.search(callback);
   }
 
   constEvaluate(context: WgslExec, type?: Type[]): Data | null {
@@ -1551,6 +1571,7 @@ export class CallExpr extends Expression {
       node.search(callback);
     }
     callback(this);
+    this.postfix?.search(callback);
   }
 }
 
@@ -1636,7 +1657,8 @@ export class ConstExpr extends Expression {
   }
 
   search(callback: (node: Node) => void): void {
-    this.initializer.search(callback);
+    callback(this);
+    this.postfix?.search(callback);
   }
 }
 
@@ -1715,6 +1737,7 @@ export class BitcastExpr extends Expression {
 
   search(callback: (node: Node) => void): void {
     this.value.search(callback);
+    this.postfix?.search(callback);
   }
 }
 
@@ -1745,7 +1768,8 @@ export class TypecastExpr extends Expression {
   }
 
   search(callback: (node: Node) => void): void {
-    this.searchBlock(this.args, callback);
+    for (const arg of this.args) arg.search(callback);
+    this.postfix?.search(callback);
   }
 }
 
@@ -1770,6 +1794,7 @@ export class ArrayIndex extends Expression {
 
   search(callback: (node: Node) => void): void {
     this.index.search(callback);
+    this.postfix?.search(callback);
   }
 }
 
@@ -1818,6 +1843,7 @@ export class UnaryOperator extends Operator {
 
   search(callback: (node: Node) => void): void {
     this.right.search(callback);
+    this.postfix?.search(callback);
   }
 }
 
@@ -1886,6 +1912,7 @@ export class BinaryOperator extends Operator {
   search(callback: (node: Node) => void): void {
     this.left.search(callback);
     this.right.search(callback);
+    this.postfix?.search(callback);
   }
 }
 
@@ -1932,6 +1959,7 @@ export class Case extends SwitchCase {
   }
 
   search(callback: (node: Node) => void): void {
+    for (const selector of this.selectors) selector.search(callback);
     this.searchBlock(this.body, callback);
   }
 }
@@ -2034,6 +2062,7 @@ export class Member extends Node {
  * @category AST
  */
 export class Attribute extends Node {
+  expressions: Expression[] = [];
   name: string;
   value: string | string[] | null;
 
@@ -2271,6 +2300,8 @@ function _getVectorData(exec: ExecInterface, values: number[], formatName: strin
 }
 
 export class VectorData extends Data {
+  // Half vectors are decoded copies, so component writes need explicit write-back.
+  halfOffset?: number;
   data: Int32Array | Uint32Array | Float32Array;
   // Set for the value of an untyped const such as `const a = vec2(1, 2)`, where
   // each use of the const converts it to the type it's used as.
@@ -2593,14 +2624,33 @@ export class TypedData extends Data {
   buffer: ArrayBuffer;
   offset: number;
 
-  constructor(data: ArrayBuffer | Float32Array | Uint32Array | Int32Array | Uint8Array | Int8Array,
-      typeInfo: TypeInfo, offset: number = 0, parent: Data | null = null) {
+  readonly byteLength: number;
+
+  constructor(data: ArrayBuffer | ArrayBufferView, typeInfo: TypeInfo,
+      offset: number = 0, parent: Data | null = null, byteLength?: number) {
     super(typeInfo, parent);
-    this.buffer = data instanceof ArrayBuffer ? data : data.buffer;
-    this.offset = offset;
+    const view = ArrayBuffer.isView(data);
+    this.buffer = view ? data.buffer as ArrayBuffer : data;
+    this.offset = offset + (view ? data.byteOffset : 0);
+    const end = parent instanceof TypedData && parent.buffer === this.buffer ?
+      parent.offset + parent.byteLength : this.offset + data.byteLength - offset;
+    this.byteLength = Math.min(end - this.offset, byteLength ?? Infinity);
+    if (this.byteLength < 0 || offset < 0) throw new RangeError("Invalid buffer view");
+  }
+
+  private _checkRange(offset: number, size: number) {
+    if (offset < this.offset || offset + size > this.offset + this.byteLength) {
+      throw new RangeError("Access outside the bound buffer range");
+    }
+  }
+
+  private _readHalf(offset: number, count: number): Float32Array {
+    this._checkRange(offset, count * 2);
+    return Float32Array.from(new Uint16Array(this.buffer, offset, count), float16ToFloat32);
   }
 
   clone(): Data {
+    this._checkRange(this.offset, this.typeInfo.size);
     const cloned = new Uint8Array(new Uint8Array(this.buffer, this.offset, this.typeInfo.size));
     return new TypedData(cloned.buffer, this.typeInfo, 0, null);
   }
@@ -2655,6 +2705,7 @@ export class TypedData extends Data {
           }
         } else if (typeInfo instanceof TypeInfo) {
           const typeName = typeInfo.getTypeName();
+          this._checkRange(offset, typeInfo.size);
           let element = 0;
           if (member === "x" || member === "r") {
             element = 0;
@@ -2673,6 +2724,10 @@ export class TypedData extends Data {
             return;
           }
           const v = value.value;
+          if (/^vec[234]h$/.test(typeName)) {
+            new Uint16Array(this.buffer, offset, Number(typeName[3]))[element] = float32ToFloat16(v);
+            return;
+          }
           if (typeName === "vec2f") {
             new Float32Array(this.buffer, offset, 2)[element] = v;
             return;
@@ -2717,7 +2772,35 @@ export class TypedData extends Data {
   setData(exec: ExecInterface, value: Data, typeInfo: TypeInfo, offset: number, context: ExecContext): void {
     const typeName = typeInfo.getTypeName();
 
-    if (typeName === "f32" || typeName === "f16") {
+    this._checkRange(offset, typeInfo.size);
+    if (value instanceof TypedData) {
+      if (typeInfo === value.typeInfo || (typeName === value.typeInfo.getTypeName() && typeInfo.size === value.typeInfo.size)) {
+        value._checkRange(value.offset, typeInfo.size);
+        const x = new Uint8Array(this.buffer, offset, typeInfo.size);
+        x.set(new Uint8Array(value.buffer, value.offset, typeInfo.size));
+        return;
+      } else {
+        console.error(`SetDataValue: Type mismatch`, typeName, value.typeInfo.getTypeName());
+        return;
+      }
+    }
+
+    if (typeName === "f16" || /^vec[234]h$/.test(typeName) || /^mat[234]x[234]h$/.test(typeName)) {
+      if (!(value instanceof ScalarData || value instanceof VectorData || value instanceof MatrixData)) {
+        throw new TypeError("Expected a numeric value for half-precision storage");
+      }
+      const src = value.data;
+      const columns = typeName.startsWith("mat") ? Number(typeName[3]) : 1;
+      const rows = typeName === "f16" ? 1 : Number(typeName[typeName.length - 2]);
+      const dst = new Uint16Array(this.buffer, offset, typeInfo.size / 2);
+      for (let c = 0; c < columns; ++c) {
+        for (let r = 0; r < rows; ++r) {
+          dst[c * (rows === 3 ? 4 : rows) + r] = float32ToFloat16(src[c * rows + r]);
+        }
+      }
+      return;
+    }
+    if (typeName === "f32") {
       if (value instanceof ScalarData) {
         new Float32Array(this.buffer, offset, 1)[0] = value.value;
       }
@@ -2737,7 +2820,7 @@ export class TypedData extends Data {
         new Int32Array(this.buffer, offset, 1)[0] = value.value;
       }
       return;
-    } else if (typeName === "vec2f" || typeName === "vec2h") {
+    } else if (typeName === "vec2f") {
       const x = new Float32Array(this.buffer, offset, 2);
       if (value instanceof VectorData) {
         x[0] = value.data[0];
@@ -2747,7 +2830,7 @@ export class TypedData extends Data {
         x[1] = value[1];
       }
       return;
-    } else if (typeName === "vec3f" || typeName === "vec3h") {
+    } else if (typeName === "vec3f") {
       const x = new Float32Array(this.buffer, offset, 3);
       if (value instanceof VectorData) {
         x[0] = value.data[0];
@@ -2759,7 +2842,7 @@ export class TypedData extends Data {
         x[2] = value[2];
       }
       return;
-    } else if (typeName === "vec4f" || typeName === "vec4h") {
+    } else if (typeName === "vec4f") {
       const x = new Float32Array(this.buffer, offset, 4);
       if (value instanceof VectorData) {
         x[0] = value.data[0];
@@ -2881,44 +2964,33 @@ export class TypedData extends Data {
         x[3] = value[3];
       }
       return;
-    } else if (typeName === "mat2x2f" || typeName === "mat2x2h") {
+    } else if (typeName === "mat2x2f") {
       this._writeMatrix(offset, 2, 2, value as MatrixData | number[]);
       return;
-    } else if (typeName === "mat2x3f" || typeName === "mat2x3h") {
+    } else if (typeName === "mat2x3f") {
       this._writeMatrix(offset, 2, 3, value as MatrixData | number[]);
       return;
-    } else if (typeName === "mat2x4f" || typeName === "mat2x4h") {
+    } else if (typeName === "mat2x4f") {
       this._writeMatrix(offset, 2, 4, value as MatrixData | number[]);
       return;
-    } else if (typeName === "mat3x2f" || typeName === "mat3x2h") {
+    } else if (typeName === "mat3x2f") {
       this._writeMatrix(offset, 3, 2, value as MatrixData | number[]);
       return;
-    } else if (typeName === "mat3x3f" || typeName === "mat3x3h") {
+    } else if (typeName === "mat3x3f") {
       this._writeMatrix(offset, 3, 3, value as MatrixData | number[]);
       return;
-    } else if (typeName === "mat3x4f" || typeName === "mat3x4h") {
+    } else if (typeName === "mat3x4f") {
       this._writeMatrix(offset, 3, 4, value as MatrixData | number[]);
       return;
-    } else if (typeName === "mat4x2f" || typeName === "mat4x2h") {
+    } else if (typeName === "mat4x2f") {
       this._writeMatrix(offset, 4, 2, value as MatrixData | number[]);
       return;
-    } else if (typeName === "mat4x3f" || typeName === "mat4x3h") {
+    } else if (typeName === "mat4x3f") {
       this._writeMatrix(offset, 4, 3, value as MatrixData | number[]);
       return;
-    } else if (typeName === "mat4x4f" || typeName === "mat4x4h") {
+    } else if (typeName === "mat4x4f") {
       this._writeMatrix(offset, 4, 4, value as MatrixData | number[]);
       return;
-    }
-
-    if (value instanceof TypedData) {
-      if (typeInfo === value.typeInfo) {
-        const x = new Uint8Array(this.buffer, offset, value.buffer.byteLength);
-        x.set(new Uint8Array(value.buffer));
-        return;
-      } else {
-        console.error(`SetDataValue: Type mismatch`, typeName, value.typeInfo.getTypeName());
-        return;
-      }
     }
 
     console.error(`SetData: Unknown type ${typeName}`);
@@ -2928,7 +3000,7 @@ export class TypedData extends Data {
     // A module-scope atomic (var<storage> a: atomic<u32>) has no postfix, but the
     // atomic builtins still need its value, resolved below like a struct member.
     const isAtomic = this.typeInfo instanceof TemplateInfo && this.typeInfo.name === "atomic";
-    if (postfix === null && !isAtomic) {
+    if (postfix === null && !isAtomic && !["i32", "u32", "f32", "f16"].includes(this.typeInfo.name)) {
       return this;
     }
 
@@ -2949,14 +3021,16 @@ export class TypedData extends Data {
         if (typeInfo instanceof ArrayInfo) {
           offset += i * typeInfo.stride;
           typeInfo = typeInfo.format;
+          this._checkRange(offset, typeInfo.size);
         } else {
           const typeName = typeInfo.getTypeName();
           // Indexing a matrix yields one column, so the offset advances by the
           // column's byte stride: 8 bytes for a 2-component column, 16 for a 3-
           // or 4-component one (a 3-component column is padded up to 16).
           const matrixColumn = (rows: number, columnType: string) => {
-            offset += i * TypedData._matrixColumnStride(rows);
-            typeInfo = exec.getTypeInfo(columnType)!;
+            const half = typeName.endsWith("h");
+            offset += i * TypedData._matrixColumnStride(rows) / (half ? 2 : 1);
+            typeInfo = exec.getTypeInfo(half ? "vec" + rows + "h" : columnType)!;
           };
           if (typeName === "mat4x4" || typeName === "mat4x4f" || typeName === "mat4x4h") {
             matrixColumn(4, "vec4f");
@@ -3013,6 +3087,7 @@ export class TypedData extends Data {
           }
         } else if (typeInfo instanceof TypeInfo) {
           const typeName = typeInfo.getTypeName();
+          this._checkRange(offset, typeInfo.size);
           if (typeName === "vec2f" || typeName === "vec3f" || typeName === "vec4f" ||
               typeName === "vec2i" || typeName === "vec3i" || typeName === "vec4i" ||
               typeName === "vec2u" || typeName === "vec3u" || typeName === "vec4u" ||
@@ -3048,20 +3123,23 @@ export class TypedData extends Data {
                     }
                     return new ScalarData(new Float32Array(this.buffer, offset + element * 4, 1), exec.getTypeInfo("f32")!, this);
                   } else if (typeName.endsWith("h")) {
-                    return new ScalarData(new Float32Array(this.buffer, offset + element * 4, 1), exec.getTypeInfo("f16")!, this);
+                    return new ScalarData(this._readHalf(offset + element * 2, 1), exec.getTypeInfo("f16")!, this);
                   } else if (typeName.endsWith("i")) {
                     return new ScalarData(new Int32Array(this.buffer, offset + element * 4, 1), exec.getTypeInfo("i32")!, this);
                   } else if (typeName.endsWith("b")) {
                     return new ScalarData(new Int32Array(this.buffer, offset + element * 4, 1), exec.getTypeInfo("bool")!, this);
                   } else if (typeName.endsWith("u")) {
-                    return new ScalarData(new Uint32Array(this.buffer, offset + element * 4, 1), exec.getTypeInfo("i32")!, this);
+                    return new ScalarData(new Uint32Array(this.buffer, offset + element * 4, 1), exec.getTypeInfo("u32")!, this);
                   }
                 }
 
-                if (typeName === "vec2f") {
+                if (typeName.endsWith("h")) {
+                  formatSuffix = "h";
+                  value.push(this._readHalf(offset + element * 2, 1)[0]);
+                } else if (typeName === "vec2f") {
                   value.push(new Float32Array(this.buffer, offset, 2)[element]);
                 } else if (typeName === "vec3f") {
-                  if ((offset + 12) >= this.buffer.byteLength) {
+                  if ((offset + 12) > this.buffer.byteLength) {
                     console.log("Insufficient buffer data");
                     return null;
                   }
@@ -3127,7 +3205,14 @@ export class TypedData extends Data {
 
     const typeName = typeInfo.getTypeName();
 
-    if (typeName === "f32") {
+    this._checkRange(offset, typeInfo.size);
+    if (typeName === "f16") {
+      return new ScalarData(this._readHalf(offset, 1), typeInfo, this);
+    } else if (/^vec[234]h$/.test(typeName)) {
+      const vec = new VectorData(this._readHalf(offset, Number(typeName[3])), typeInfo, this);
+      vec.halfOffset = offset;
+      return vec;
+    } else if (typeName === "f32") {
       return new ScalarData(new Float32Array(this.buffer, offset, 1), typeInfo, this);
     } else if (typeName === "i32") {
       return new ScalarData(new Int32Array(this.buffer, offset, 1), typeInfo, this);
@@ -3208,7 +3293,17 @@ export class TypedData extends Data {
   toArray(): number[] | Float32Array | Int32Array | Uint32Array | null {
     const typeName = this.typeInfo.getTypeName();
 
-    if (typeName === "f32" || typeName === "f16") {
+    this._checkRange(this.offset, this.typeInfo.size);
+    if (typeName === "f16" || /^vec[234]h$/.test(typeName)) {
+      return this._readHalf(this.offset, this.typeInfo.size / 2);
+    } else if (/^mat[234]x[234]h$/.test(typeName)) {
+      const rows = Number(typeName[5]), columns = Number(typeName[3]);
+      const result = new Float32Array(rows * columns);
+      for (let c = 0; c < columns; ++c) {
+        result.set(this._readHalf(this.offset + c * TypedData._matrixColumnStride(rows) / 2, rows), c * rows);
+      }
+      return result;
+    } else if (typeName === "f32") {
       return new Float32Array(this.buffer, this.offset, 1);
     } else if (typeName === "i32" || typeName === "atomic<i32>" || typeName === "x32") {
       return new Int32Array(this.buffer, this.offset, 1);
@@ -3216,11 +3311,11 @@ export class TypedData extends Data {
       return new Uint32Array(this.buffer, this.offset, 1);
     } else if (typeName === "bool") {
       return new Int32Array(this.buffer, this.offset, 1);
-    } else if (typeName === "vec2f" || typeName === "vec2h") {
+    } else if (typeName === "vec2f") {
       return new Float32Array(this.buffer, this.offset, 2);
-    } else if (typeName === "vec3f" || typeName === "vec3h") {
+    } else if (typeName === "vec3f") {
       return new Float32Array(this.buffer, this.offset, 3);
-    } else if (typeName === "vec4f" || typeName === "vec4h") {
+    } else if (typeName === "vec4f") {
       return new Float32Array(this.buffer, this.offset, 4);
     } else if (typeName === "vec2i") {
       return new Int32Array(this.buffer, this.offset, 2);
@@ -3240,23 +3335,23 @@ export class TypedData extends Data {
       return new Uint32Array(this.buffer, this.offset, 3);
     } else if (typeName === "vec4b") {
       return new Uint32Array(this.buffer, this.offset, 4);
-    } else if (typeName === "mat2x2f" || typeName === "mat2x2h") {
+    } else if (typeName === "mat2x2f") {
       return this._readMatrix(this.offset, 2, 2);
-    } else if (typeName === "mat2x3f" || typeName === "mat2x3h") {
+    } else if (typeName === "mat2x3f") {
       return this._readMatrix(this.offset, 2, 3);
-    } else if (typeName === "mat2x4f" || typeName === "mat2x4h") {
+    } else if (typeName === "mat2x4f") {
       return this._readMatrix(this.offset, 2, 4);
-    } else if (typeName === "mat3x2f" || typeName === "mat3x2h") {
+    } else if (typeName === "mat3x2f") {
       return this._readMatrix(this.offset, 3, 2);
-    } else if (typeName === "mat3x3f" || typeName === "mat3x3h") {
+    } else if (typeName === "mat3x3f") {
       return this._readMatrix(this.offset, 3, 3);
-    } else if (typeName === "mat3x4f" || typeName === "mat3x4h") {
+    } else if (typeName === "mat3x4f") {
       return this._readMatrix(this.offset, 3, 4);
-    } else if (typeName === "mat4x2f" || typeName === "mat4x2h") {
+    } else if (typeName === "mat4x2f") {
       return this._readMatrix(this.offset, 4, 2);
-    } else if (typeName === "mat4x3f" || typeName === "mat4x3h") {
+    } else if (typeName === "mat4x3f") {
       return this._readMatrix(this.offset, 4, 3);
-    } else if (typeName === "mat4x4f" || typeName === "mat4x4h") {
+    } else if (typeName === "mat4x4f") {
       return this._readMatrix(this.offset, 4, 4);
     }
 
@@ -3267,37 +3362,37 @@ export class TypedData extends Data {
     let s = "";
     if (this.typeInfo instanceof ArrayInfo) {
       if (this.typeInfo.format.name === "f32") {
-        const fa = new Float32Array(this.buffer, this.offset);
+        const fa = new Float32Array(this.buffer, this.offset, Math.floor(this.byteLength / 4));
         s = `[${fa[0]}`;
         for (let i = 1; i < fa.length; ++i) {
           s += `, ${fa[i]}`;
         }
       } else if (this.typeInfo.format.name === "i32") {
-        const fa = new Int32Array(this.buffer, this.offset);
+        const fa = new Int32Array(this.buffer, this.offset, Math.floor(this.byteLength / 4));
         s = `[${fa[0]}`;
         for (let i = 1; i < fa.length; ++i) {
           s += `, ${fa[i]}`;
         }
       } else if (this.typeInfo.format.name === "u32") {
-        const fa = new Uint32Array(this.buffer, this.offset);
+        const fa = new Uint32Array(this.buffer, this.offset, Math.floor(this.byteLength / 4));
         s = `[${fa[0]}`;
         for (let i = 1; i < fa.length; ++i) {
           s += `, ${fa[i]}`;
         }
       } else if (this.typeInfo.format.name === "vec2f") {
-        const fa = new Float32Array(this.buffer, this.offset);
+        const fa = new Float32Array(this.buffer, this.offset, Math.floor(this.byteLength / 4));
         s = `[${fa[0]}, ${fa[1]}]`;
         for (let i = 1; i < fa.length / 2; ++i) {
           s += `, [${fa[i * 2]}, ${fa[i * 2 + 1]}]`;
         }
       } else if (this.typeInfo.format.name === "vec3f") {
-        const fa = new Float32Array(this.buffer, this.offset);
+        const fa = new Float32Array(this.buffer, this.offset, Math.floor(this.byteLength / 4));
         s = `[${fa[0]}, ${fa[1]}, ${fa[2]}]`;
         for (let i = 4; i < fa.length; i += 4) {
           s += `, [${fa[i]}, ${fa[i + 1]}, ${fa[i + 2]}]`;
         }
       } else if (this.typeInfo.format.name === "vec4f") {
-        const fa = new Float32Array(this.buffer, this.offset);
+        const fa = new Float32Array(this.buffer, this.offset, Math.floor(this.byteLength / 4));
         s = `[${fa[0]}, ${fa[1]}, ${fa[2]}, ${fa[3]}]`;
         for (let i = 4; i < fa.length; i += 4) {
           s += `, [${fa[i]}, ${fa[i + 1]}, ${fa[i + 2]}, ${fa[i + 3]}]`;
@@ -3316,9 +3411,10 @@ export class TypedData extends Data {
 
 // A bound sampler. Holds the GPUSamplerDescriptor so sampling builtins can
 // honor the compare function, filter modes, and address modes. All fields are
-// optional; sampling falls back to linear filtering + clamp-to-edge, and the
+// optional. Sampling defaults to nearest filtering and clamp-to-edge. The
 // compare function defaults to "less-equal" (typical for shadow maps).
 export class SamplerData extends Data {
+  fromTable = false;
   descriptor: Record<string, unknown>;
 
   constructor(descriptor: Record<string, unknown>, typeInfo: TypeInfo) {
@@ -3327,7 +3423,7 @@ export class SamplerData extends Data {
   }
 
   clone(): Data {
-    return new SamplerData(this.descriptor, this.typeInfo);
+    return Object.assign(new SamplerData(this.descriptor, this.typeInfo), {fromTable: this.fromTable});
   }
 
   // A sampler variable evaluated as a plain expression (e.g. passed as a
@@ -3343,6 +3439,8 @@ export class SamplerData extends Data {
 }
 
 export class TextureData extends Data {
+  fromTable = false;
+  filterable?: boolean;
   data: Array<ArrayBuffer | Float32Array | Uint32Array | Int32Array | Uint8Array | Int8Array>;
   descriptor: Object;
   view: Object | null;
@@ -3356,7 +3454,8 @@ export class TextureData extends Data {
   }
 
   clone(): Data {
-    return new TextureData(this.data, this.typeInfo, this.descriptor, this.view);
+    return Object.assign(new TextureData(this.data, this.typeInfo, this.descriptor, this.view),
+      {fromTable: this.fromTable, filterable: this.filterable});
   }
 
   // A texture variable evaluated as a plain expression (e.g. passed as a
@@ -3370,41 +3469,30 @@ export class TextureData extends Data {
     return this;
   }
 
-  get width(): number {
+  private _extent(axis: number, key: string): number {
     const size = this.descriptor["size"];
-    if (size instanceof Array && size.length > 0) {
-      return size[0] ?? 0;
-    } else if (size instanceof Object) {
-      return size["width"] ?? 0;
-    }
-    return 0;
+    return (Array.isArray(size) ? size[axis] : size?.[key]) ?? 1;
+  }
+
+  get width(): number {
+    return Math.max(1, this._extent(0, "width") >> (this.view?.["baseMipLevel"] ?? 0));
   }
 
   get height(): number {
-    const size = this.descriptor["size"];
-    if (size instanceof Array && size.length > 1) {
-      return size[1] ?? 0;
-    } else if (size instanceof Object) {
-      return size["height"] ?? 0;
-    }
-    return 0;
+    return Math.max(1, this._extent(1, "height") >> (this.view?.["baseMipLevel"] ?? 0));
   }
 
   get depthOrArrayLayers(): number {
-    const size = this.descriptor["size"];
-    if (size instanceof Array && size.length > 2) {
-      return size[2] ?? 0;
-    } else if (size instanceof Object) {
-      return size["depthOrArrayLayers"] ?? 0;
-    }
-    return 0;
+    const depth = this._extent(2, "depthOrArrayLayers");
+    if (this.dimension === "3d") return Math.max(1, depth >> (this.view?.["baseMipLevel"] ?? 0));
+    if (this.view?.["arrayLayerCount"] !== undefined) return this.view["arrayLayerCount"];
+    if (this.view?.["dimension"] === "2d") return 1;
+    if (this.view?.["dimension"] === "cube") return 6;
+    return depth - (this.view?.["baseArrayLayer"] ?? 0);
   }
 
   get format(): string {
-    if (this.descriptor) {
-      return this.descriptor["format"] ?? "rgba8unorm";
-    }
-    return "rgba8unorm";
+    return this.view?.["format"] ?? this.descriptor["format"] ?? "rgba8unorm";
   }
 
   get sampleCount(): number {
@@ -3415,10 +3503,8 @@ export class TextureData extends Data {
   }
 
   get mipLevelCount(): number {
-    if (this.descriptor) {
-      return this.descriptor["mipLevelCount"] ?? 1;
-    }
-    return 1;
+    return this.view?.["mipLevelCount"] ??
+      ((this.descriptor["mipLevelCount"] ?? 1) - (this.view?.["baseMipLevel"] ?? 0));
   }
 
   get dimension(): string {
@@ -3429,12 +3515,12 @@ export class TextureData extends Data {
   }
 
   getMipLevelSize(level: number): number[] {
-    if (level >= this.mipLevelCount) {
+    if (level < 0 || level >= this.mipLevelCount) {
       return [0, 0, 0];
     }
 
     const size = [this.width, this.height, this.depthOrArrayLayers];
-    for (let i = 0; i < size.length; ++i) {
+    for (let i = 0; i < (this.dimension === "3d" ? 3 : 2); ++i) {
       size[i] = Math.max(1, size[i] >> level);
     }
 
@@ -3511,7 +3597,7 @@ export class TextureData extends Data {
   // The bytes of a mip level. A typed array is viewed in place rather than
   // copied, so writes reach the caller's data.
   _mipBytes(mipLevel: number): Uint8Array {
-    const buffer = this.data[mipLevel];
+    const buffer = this.data[mipLevel + (this.view?.["baseMipLevel"] ?? 0)];
     return ArrayBuffer.isView(buffer)
         ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
         : new Uint8Array(buffer);
@@ -3519,19 +3605,23 @@ export class TextureData extends Data {
 
   getPixel(x: number, y: number, z: number = 0, mipLevel: number = 0): number[] | null {
     const texelByteSize = this.texelByteSize;
-    const bytesPerRow = this.bytesPerRow;
-    const height = this.height;
+    const [width, height, layers] = this.getMipLevelSize(mipLevel);
+    if (x < 0 || x >= width || y < 0 || y >= height || z < 0 || z >= layers) return null;
+    const bytesPerRow = width * texelByteSize;
+    z += this.view?.["baseArrayLayer"] ?? 0;
     const imageData = this._mipBytes(mipLevel);
-    const raw = getTexturePixel(imageData, x, y, z, mipLevel, height, bytesPerRow, texelByteSize, this.format);
+    const raw = getTexturePixel(imageData, x, y, z, 0, height, bytesPerRow, texelByteSize, this.format);
     return this.applySwizzle(raw);
   }
 
   setPixel(x: number, y: number, z: number, mipLevel: number, value: number[]): void {
     const texelByteSize = this.texelByteSize;
-    const bytesPerRow = this.bytesPerRow;
-    const height = this.height;
+    const [width, height, layers] = this.getMipLevelSize(mipLevel);
+    if (x < 0 || x >= width || y < 0 || y >= height || z < 0 || z >= layers) return;
+    const bytesPerRow = width * texelByteSize;
+    z += this.view?.["baseArrayLayer"] ?? 0;
     const imageData = this._mipBytes(mipLevel);
-    setTexturePixel(imageData, x, y, z, mipLevel, height, bytesPerRow, texelByteSize, this.format, value);
+    setTexturePixel(imageData, x, y, z, 0, height, bytesPerRow, texelByteSize, this.format, value);
   }
 }
 

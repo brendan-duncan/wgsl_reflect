@@ -5,7 +5,17 @@
   "author": "Brendan Duncan",
   "license": "MIT",
   "module": "wgsl_reflect.module.js",
-  "main": "wgsl_reflect.node.js",
+  "main": "./wgsl_reflect.node.cjs",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "import": "./wgsl_reflect.module.js",
+      "require": "./wgsl_reflect.node.cjs",
+      "default": "./wgsl_reflect.module.js"
+    },
+    "./wgsl_reflect.node.js": "./wgsl_reflect.node.cjs",
+    "./*": "./*"
+  },
   "types": "types/index.d.ts",
   "type": "module",
   "repository": {
@@ -20,8 +30,8 @@
   "files": [
     "wgsl_reflect.module.js",
     "wgsl_reflect.module.js.map",
-    "wgsl_reflect.node.js",
-    "wgsl_reflect.node.js.map",
+    "wgsl_reflect.node.cjs",
+    "wgsl_reflect.node.cjs.map",
     "LICENSE.md",
     "package.json",
     "README.md",
@@ -34,7 +44,7 @@
     "build": "rollup -c rollup.config.js",
     "watch": "npm run watch:js",
     "watch:js": "rollup -c rollup.config.js --watch",
-    "test": "cd test; node test_node.js"
+    "test": "node --test test/review.test.js && cd test && node test_node.js"
   },
   "keywords": [
     "wgsl_reflect",
@@ -59,8 +69,8 @@
       "README.md",
       "wgsl_reflect.module.js",
       "wgsl_reflect.module.js.map",
-      "wgsl_reflect.node.js",
-      "wgsl_reflect.node.js.map",
+      "wgsl_reflect.node.cjs",
+      "wgsl_reflect.node.cjs.map",
       "types"
     ]
   }

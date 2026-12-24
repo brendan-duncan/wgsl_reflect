@@ -30,8 +30,9 @@ export async function run() {
     await test("foo=-2", function (test) {
       const scanner = new WgslScanner("foo=-1;");
       const tokens = scanner.scanTokens();
-      test.equals(tokens.length, 5);
-      test.equals(tokens[2].type, TokenTypes.tokens.int_literal);
+      test.equals(tokens.length, 6);
+      test.equals(tokens[2].type, TokenTypes.tokens.minus);
+      test.equals(tokens[3].type, TokenTypes.tokens.int_literal);
     });
 
     await test("1-2", function (test) {
@@ -122,17 +123,19 @@ export async function run() {
     await test("-123", function (test) {
       const scanner = new WgslScanner("-123");
       const tokens = scanner.scanTokens();
-      test.equals(tokens.length, 2);
-      test.equals(tokens[0].type, TokenTypes.tokens.int_literal);
-      test.equals(tokens[0].lexeme, "-123");
+      test.equals(tokens.length, 3);
+      test.equals(tokens[0].type, TokenTypes.tokens.minus);
+      test.equals(tokens[1].type, TokenTypes.tokens.int_literal);
+      test.equals(tokens[1].lexeme, "123");
     });
 
     await test("-.123", function (test) {
       const scanner = new WgslScanner("-.123");
       const tokens = scanner.scanTokens();
-      test.equals(tokens.length, 2);
-      test.equals(tokens[0].type, TokenTypes.tokens.decimal_float_literal);
-      test.equals(tokens[0].lexeme, "-.123");
+      test.equals(tokens.length, 3);
+      test.equals(tokens[0].type, TokenTypes.tokens.minus);
+      test.equals(tokens[1].type, TokenTypes.tokens.decimal_float_literal);
+      test.equals(tokens[1].lexeme, ".123");
     });
 
     await test("123u", function (test) {

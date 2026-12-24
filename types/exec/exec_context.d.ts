@@ -18,6 +18,7 @@ export declare class FunctionRef {
 }
 export declare class ExecContext {
     parent: ExecContext | null;
+    module: ExecContext;
     variables: Map<string, VarRef>;
     functions: Map<string, FunctionRef>;
     derivatives: Map<object, Data>;

@@ -7,6 +7,35 @@ function _newWgslExec(code) {
 
 export async function run() {
     await group("WgslExec", async function () {
+        await test("dispatch, lexical scopes and memory lifetimes match WebGPU", async function (test) {
+            const shader = `
+                const B = 0u;
+                override WIDTH = 32u;
+                @group(0u) @binding(B) var<storage, read_write> dst: array<u32>;
+                var<private> p: u32;
+                var<workgroup> scratch: array<u32, 64>;
+                fn second(x: u32, y: u32) -> u32 { return y; }
+                fn take(x: u32) {}
+                struct Inputs {
+                    @builtin(global_invocation_id) id: vec3u,
+                    @builtin(local_invocation_index) i: u32,
+                }
+                @compute @workgroup_size(WIDTH * 2u)
+                fn main(v: Inputs) {
+                    p += 1u;
+                    scratch[v.i] += 1u;
+                    let x = 7u;
+                    take(2u);
+                    dst[v.id.x] = second(3u, x) + p + scratch[v.i] + u32(0x1.8p+1);
+                }`;
+            const dst = new Uint32Array(128);
+            const bg = {0: {0: dst}};
+            const gpu = new Uint32Array(await webgpuDispatch(shader, "main", 2, bg));
+            _newWgslExec(shader).dispatchWorkgroups("main", 2, bg);
+            test.equals(dst, gpu);
+            test.equals(dst[127], 12);
+        });
+
         await test("sampler binding in dispatchWorkgroups", async function (test) {
             // Regression (issue #100): a {sampler: descriptor} bind group entry
             // was ignored by dispatchWorkgroups (treated as a storage buffer),
