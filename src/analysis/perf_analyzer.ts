@@ -680,7 +680,13 @@ class PerfAnalyzer {
             if (type.name === "vec3") return 3 * comp;
             if (type.name === "vec4") return 4 * comp;
             const m = /^mat(\d)x(\d)$/.exec(type.name);
-            if (m) return Number(m[1]) * Number(m[2]) * comp;
+            if (m) {
+                // matCxR is C column vectors of R components; each column is
+                // padded out to the alignment of vecR (vec3 columns take 16 bytes).
+                const rows = Number(m[2]);
+                const colSize = rows * comp;
+                return Number(m[1]) * roundUp(colSize, this._alignOfVec(rows, comp));
+            }
             return null;
         }
         if (type instanceof AST.Struct) {
@@ -706,6 +712,11 @@ class PerfAnalyzer {
         return roundUp(offset, maxAlign);
     }
 
+    // AlignOf(vecN<T>) for a component size of `comp` bytes.
+    private _alignOfVec(n: number, comp: number): number {
+        return n === 2 ? 2 * comp : 4 * comp;
+    }
+
     private _alignOfType(type: AST.Type | null): number {
         if (!type) return 4;
         if (type instanceof AST.ArrayType) return this._alignOfType(type.format);
@@ -713,7 +724,8 @@ class PerfAnalyzer {
             const comp = SCALAR_SIZE.get(type.format?.name ?? "") ?? 4;
             if (type.name === "vec2") return 2 * comp;
             if (type.name === "vec3" || type.name === "vec4") return 4 * comp;
-            if (/^mat\dx\d$/.test(type.name)) return 4 * comp;
+            const m = /^mat(\d)x(\d)$/.exec(type.name);
+            if (m) return this._alignOfVec(Number(m[2]), comp);
             if (type.name === "atomic") return comp;
             return comp;
         }
