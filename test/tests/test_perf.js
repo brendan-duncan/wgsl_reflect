@@ -257,6 +257,20 @@ export async function run() {
       test.equals(f[0].severity, "high");
     });
 
+    await test("#2b workgroup matrix columns are padded to the vector alignment", function (test) {
+      // mat4x3<f32> is 4 columns of 16 bytes (vec3 pads to 16) = 64 bytes, so
+      // 300 of them are 19200 bytes, over the 16384 limit.
+      const { byRule } = findingsByRule(`
+        var<workgroup> tiles: array<mat4x3<f32>, 300>;
+        @compute @workgroup_size(64)
+        fn main(@builtin(local_invocation_id) tid: vec3u) {
+          tiles[tid.x][0] = vec3f(1.0);
+        }`);
+      const f = byRule["workgroup-storage-oversized"];
+      test.notNull(f, "300 x mat4x3<f32> is 19200 bytes and should be flagged");
+      test.true(f[0].message.includes("19200 bytes"), f[0].message);
+    });
+
     await test("#2b small workgroup storage is not flagged", function (test) {
       const { byRule } = findingsByRule(`
         var<workgroup> tmp: array<u32, 128>;
